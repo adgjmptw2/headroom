@@ -152,8 +152,8 @@ fn statusline() {
         match &login {
             Some(lg) => {
                 // a session that has not asked anything since /login still shows the account it had
-                let whose =
-                    collectors::claude::owner(&l.latest, &l.state, &scope, &samples).unwrap_or_else(|| lg.id.clone());
+                let whose = collectors::claude::owner(&l.latest, &l.state, &scope, &samples, &lg.id)
+                    .unwrap_or_else(|| lg.id.clone());
                 for s in &mut samples {
                     s.account = whose.clone();
                 }
@@ -162,7 +162,7 @@ fn statusline() {
             // signed out: an older session's readings still belong to whose reset times they carry; the place has no
             // login now. Before logins were told apart, the folder's own readings as before.
             None if l.state.has_logins(&scope) => {
-                match collectors::claude::owner(&l.latest, &l.state, &scope, &samples) {
+                match collectors::claude::owner(&l.latest, &l.state, &scope, &samples, identity::SIGNED_OUT) {
                     Some(whose) => samples.iter_mut().for_each(|s| s.account = whose.clone()),
                     None => samples.clear(),
                 }

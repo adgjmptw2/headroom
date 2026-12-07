@@ -80,6 +80,8 @@ mod app {
         forced_pending: AtomicBool,
         /// A view is being computed.
         showing: AtomicBool,
+        /// A view was asked for while one was being computed (an account was renamed or hidden): make one more.
+        show_pending: AtomicBool,
         views: Sender<View>,
     }
 
@@ -124,6 +126,7 @@ mod app {
             reading: AtomicBool::new(false),
             forced_pending: AtomicBool::new(false),
             showing: AtomicBool::new(false),
+            show_pending: AtomicBool::new(false),
             views: tx,
         });
         let mut view = tray_view::build(&[], &[], time::now_ms());
@@ -178,6 +181,13 @@ mod app {
                     start_read(&work, AgyMode::Force);
                     read = Instant::now();
                 }
+            }
+            // clicks on the icon or the strip while a name dialog was open: not acted on afterwards
+            if crate::dialog::take_closed() {
+                clicks.try_iter().for_each(drop);
+                widget.take_click();
+                left_down = false;
+                left_closes = false;
             }
             for press in clicks.try_iter() {
                 let Some(p) = &panel else { continue };
@@ -298,11 +308,18 @@ mod app {
 
     fn start_show(work: &Arc<Work>) {
         if work.showing.swap(true, Ordering::AcqRel) {
+            // the one running may have read the files before the change: one more after it
+            work.show_pending.store(true, Ordering::Release);
             return;
         }
         let work = work.clone();
         std::thread::spawn(move || {
-            let _ = work.views.send(compute(&work.store));
+            loop {
+                let _ = work.views.send(compute(&work.store));
+                if !work.show_pending.swap(false, Ordering::AcqRel) {
+                    break;
+                }
+            }
             work.showing.store(false, Ordering::Release);
         });
     }

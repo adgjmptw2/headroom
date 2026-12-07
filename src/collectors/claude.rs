@@ -12,29 +12,31 @@ use crate::identity::{self, Login};
 use crate::model::{FIVE_HOUR, Sample, Vendor, WEEKLY, percent};
 use crate::store::{FileStamp, Latest, State};
 
-/// Whose readings these are when their reset times are those of a login already seen at `scope`: a Claude Code
-/// session that has not asked anything since `/login` still shows the limits of the account it had, while the folder
-/// already says the new one. Two accounts do not share reset times to the second. `None`: no login matches.
-pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample]) -> Option<String> {
-    // the windows that say when they reset; one alone is enough
+/// Whose readings these are, when not `current`'s (the login the folder says now): a Claude Code session that has not
+/// asked anything since `/login` still shows the limits of the account it had. Its reset times tell — but Claude
+/// rounds them, so two accounts can share one: `current` wins a tie, and another login is chosen only when both windows'
+/// reset times are its own and no other login's. `None`: `current`'s.
+pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample], current: &str) -> Option<String> {
     let timed: Vec<&Sample> = samples.iter().filter(|s| s.resets_at.is_some()).collect();
-    if timed.is_empty() {
+    let fits = |id: &str| {
+        timed.iter().all(|s| {
+            latest
+                .samples
+                .get(&format!("claude|{id}||{}", s.window))
+                .is_some_and(|p| p.resets_at == s.resets_at)
+        })
+    };
+    if timed.len() < 2 || fits(current) {
         return None;
     }
-    state
+    let mut others = state
         .logins
         .iter()
         .filter(|(_, m)| m.vendor == Vendor::Claude && m.scope == scope)
         .filter_map(|(k, _)| k.split_once('|').map(|(_, id)| id))
-        .find(|id| {
-            timed.iter().all(|s| {
-                latest
-                    .samples
-                    .get(&format!("claude|{id}||{}", s.window))
-                    .is_some_and(|p| p.resets_at == s.resets_at)
-            })
-        })
-        .map(str::to_owned)
+        .filter(|id| *id != current && fits(id));
+    let one = others.next()?;
+    others.next().is_none().then(|| one.to_owned())
 }
 
 /// Who Claude folder `dir` (id `folder`) is logged in as now, from its `.claude.json` — read again only when the file
@@ -42,11 +44,16 @@ pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample]) ->
 pub fn login(state: &mut State, dir: &Path, folder: &str) -> (Option<Login>, bool) {
     let path = identity::claude_json_path(dir);
     let cached = state.claude_json.get(folder).cloned();
-    let Ok(meta) = fs::metadata(&path) else {
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
         // no file: nobody is logged in there
-        let changed = cached.is_some();
-        state.claude_json.remove(folder);
-        return (None, changed);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let changed = cached.is_some();
+            state.claude_json.remove(folder);
+            return (None, changed);
+        }
+        // held by another program for a moment: keep who it was, try again next time
+        Err(_) => return (cached.and_then(|c| c.login), false),
     };
     let modified_ms = meta
         .modified()
@@ -201,20 +208,20 @@ mod tests {
         )
         };
         assert_eq!(
-            owner(&latest, &st, scope, &reading(1_000, 9_000)).as_deref(),
+            owner(&latest, &st, scope, &reading(1_000, 9_000), "id:new").as_deref(),
             Some("id:old")
         );
         assert_eq!(
-            owner(&latest, &st, scope, &reading(2_000, 8_000)).as_deref(),
-            Some("id:new")
+            owner(&latest, &st, scope, &reading(2_000, 8_000), "id:new").as_deref(),
+            None
         );
         assert_eq!(
-            owner(&latest, &st, scope, &reading(3_000, 9_000)),
+            owner(&latest, &st, scope, &reading(3_000, 9_000), "id:new"),
             None,
             "a new window: the folder's login"
         );
         assert_eq!(
-            owner(&latest, &st, "claude|d:\\other", &reading(1_000, 9_000)),
+            owner(&latest, &st, "claude|d:\\other", &reading(1_000, 9_000), "id:new"),
             None,
             "another folder"
         );
@@ -224,7 +231,18 @@ mod tests {
             5,
         );
         assert_eq!(no_weekly_reset.len(), 2);
-        assert_eq!(owner(&latest, &st, scope, &no_weekly_reset).as_deref(), Some("id:old"));
+        assert_eq!(
+            owner(&latest, &st, scope, &no_weekly_reset, "id:new"),
+            None,
+            "one reset time alone could be another account's by chance"
+        );
+        // the login in use shares its reset times with another: it keeps its own readings
+        assert_eq!(owner(&latest, &st, scope, &reading(1_000, 9_000), "id:old"), None);
+        // signed out: still found by its reset times
+        assert_eq!(
+            owner(&latest, &st, scope, &reading(2_000, 8_000), crate::identity::SIGNED_OUT).as_deref(),
+            Some("id:new")
+        );
     }
 
     #[test]

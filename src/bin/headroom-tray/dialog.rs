@@ -31,6 +31,13 @@ thread_local! {
     static DONE: Cell<Option<bool>> = const { Cell::new(None) };
     static TEXT: RefCell<String> = const { RefCell::new(String::new()) };
     static OPEN: Cell<bool> = const { Cell::new(false) };
+    /// A dialog closed since the last `take_closed`.
+    static CLOSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a dialog closed since the last call: clicks queued while it was open are stale.
+pub fn take_closed() -> bool {
+    CLOSED.with(|c| c.replace(false))
 }
 
 /// A name dialog is open (the panel must not close because focus moved to it).
@@ -169,6 +176,7 @@ pub fn ask_name(owner: HWND, title: &str, current: &str) -> Option<String> {
         DestroyWindow(dlg);
         DeleteObject(font);
         OPEN.with(|o| o.set(false));
+        CLOSED.with(|c| c.set(true));
         SetForegroundWindow(owner);
         if quit {
             PostQuitMessage(0);
