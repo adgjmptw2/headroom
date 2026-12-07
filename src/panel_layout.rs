@@ -1164,11 +1164,12 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
     l
 }
 
-/// The strip's number for a ring whose hole is `hole` pixels wide: in the number face if it fits (digits about 7 px),
-/// else the tiny one (about 6 px), else none — a full red ring says it alone.
+/// The strip's number for a ring whose hole is `hole` pixels wide: in the number face if it fits, else the tiny one,
+/// else none — a full red ring says it alone. Digit widths measured with GDI at 96 DPI: Segoe UI semibold 13 px
+/// "100" = 24 px (8 a digit), regular 11 px "100" = 18 px (6 a digit); both grow with the scale like the hole.
 fn ring_number(n: String, hole: i32) -> (Font, String) {
     let digits = n.chars().count() as i32;
-    if digits * 7 <= hole {
+    if digits * 8 <= hole {
         (Font::Number, n)
     } else if digits * 6 <= hole {
         (Font::Tiny, n)
@@ -1551,7 +1552,8 @@ mod tests {
             for b in &rings[i + 1..] {
                 assert!(a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y, "{a:?} {b:?}");
             }
-            // the percent sits inside its ring and fits its hole (heading digits about 8.5 px, body 7.5 px)
+            // the percent sits inside its ring and fits its hole; widths measured with GDI at 96 DPI: heading
+            // (Segoe UI semibold 13) "100%" = 36 px, "68%" = 28; body (regular 12) "100%" = 28
             let hole = a.w - 1 - 2 * strokes[i].1;
             let (text, font) = l
                 .items
@@ -1561,8 +1563,9 @@ mod tests {
                     _ => None,
                 })
                 .expect("a percent in every ring");
-            let per = if font == Font::Heading { 8.5 } else { 7.5 };
-            assert!(text.chars().count() as f64 * per <= f64::from(hole), "{text} in {hole}");
+            let (digit, sign) = if font == Font::Heading { (8.5, 11.0) } else { (7.0, 8.0) };
+            let w = text.chars().map(|c| if c == '%' { sign } else { digit }).sum::<f64>();
+            assert!(w <= f64::from(hole), "{text} ({w}) in {hole}");
         }
         let texts: Vec<&str> = l
             .items
@@ -1621,15 +1624,17 @@ mod tests {
                     if let Item::Text { r: tr, text, font, .. } = t
                         && tr == r
                     {
-                        let per = if *font == Font::Number { 7 } else { 6 };
+                        let per = if *font == Font::Number { 8 } else { 6 };
                         assert!(text.chars().count() as i32 * per <= hole, "{h}: {text} in {hole}");
                     }
                 }
             }
         }
         assert_eq!(ring_number("100".into(), 15), (Font::Tiny, String::new()));
-        assert_eq!(ring_number("100".into(), 19), (Font::Tiny, "100".into()));
-        assert_eq!(ring_number("68".into(), 15), (Font::Number, "68".into()));
+        assert_eq!(ring_number("100".into(), 21), (Font::Tiny, "100".into()));
+        assert_eq!(ring_number("100".into(), 25), (Font::Number, "100".into()));
+        assert_eq!(ring_number("68".into(), 15), (Font::Tiny, "68".into()));
+        assert_eq!(ring_number("68".into(), 16), (Font::Number, "68".into()));
     }
 
     #[test]
