@@ -129,14 +129,12 @@ pub enum Item {
         vendor: Vendor,
         mono: bool,
     },
-    /// Two rings from 12 o'clock: the 5-hour window outside, the weekly one inside, `stroke` wide.
+    /// A ring filled from 12 o'clock to `used` of 100 in the level's colour, `stroke` wide; `None` draws only the track.
     Ring {
         r: Rect,
         stroke: i32,
-        outer: Option<f64>,
-        outer_level: Level,
-        inner: Option<f64>,
-        inner_level: Level,
+        used: Option<f64>,
+        level: Level,
     },
     /// `count` dots as tall as `r`, spread over its width, one lit per 10 %.
     DotBar {
@@ -309,6 +307,15 @@ fn left_or_note(row: &PanelRow) -> &str {
 
 fn find<'a>(g: &'a PanelGroup, label: &str) -> Option<&'a PanelRow> {
     g.rows.iter().find(|r| r.label == label)
+}
+
+/// About the width of `s` in the small face (Segoe UI 11, Hangul from Malgun Gothic), a little generous so it is never
+/// cut: Latin narrow, Hangul wide.
+fn small_w(s: &str) -> i32 {
+    match s.chars().map(|c| if c.is_ascii() { 6 } else { 12 }).sum::<i32>() {
+        0 => 0,
+        w => w + 4,
+    }
 }
 
 /// Width of `s` in a 12-pixel fixed-width face (Consolas): Latin narrow, Hangul wide.
@@ -581,131 +588,106 @@ fn slate(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i
     y
 }
 
-/// Rings: a tile per tool, three to a line, with the 5-hour ring outside and the weekly one inside around its logo;
-/// then a list with the time left of each window.
+/// Rings: a tile per tool, two to a line, with its logo, name and age, then one ring per window side by side (the
+/// first two: 5 hours and the week) with the percent inside and the window's name and time left under it. Any further
+/// window (OpenCode's month) is a line of text below.
 fn rings(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
-    const TILE_H: i32 = 136;
-    const RING: i32 = 76;
+    const BASE_H: i32 = 140;
     if groups.is_empty() {
         return nothing_yet(l, 12, y);
     }
-    let cols = groups.len().clamp(1, 3) as i32;
-    let tw = (WIDTH - 24 - (cols - 1) * 8) / cols;
-    for (i, g) in groups.iter().enumerate() {
-        let (col, line) = (i as i32 % cols, i as i32 / cols);
-        let t = Rect::new(12 + col * (tw + 8), y + line * (TILE_H + 8), tw, TILE_H);
-        l.items.push(Item::Panel {
-            r: t,
-            surface: Surface::Tile,
+    let tw = (WIDTH - 24 - 8) / 2;
+    let height = |g: &PanelGroup| BASE_H + g.rows.len().saturating_sub(RINGS) as i32 * EXTRA_H;
+    for line in groups.chunks(2) {
+        // tiles side by side share one height
+        let th = line.iter().map(height).max().unwrap_or(BASE_H);
+        for (col, g) in line.iter().enumerate() {
+            ring_tile(l, g, Rect::new(12 + col as i32 * (tw + 8), y, tw, th));
+        }
+        y += th + 8;
+    }
+    y - 8
+}
+
+/// Rings drawn per tile; the rest of a tool's windows are text lines.
+const RINGS: usize = 2;
+/// Height of one of those text lines.
+const EXTRA_H: i32 = 18;
+
+fn ring_tile(l: &mut Layout, g: &PanelGroup, t: Rect) {
+    const RING: i32 = 54;
+    const COL: i32 = 70;
+    l.items.push(Item::Panel {
+        r: t,
+        surface: Surface::Tile,
+    });
+    l.items.push(Item::Logo {
+        r: Rect::new(t.x + 12, t.y + 13, 16, 16),
+        vendor: g.vendor,
+        mono: false,
+    });
+    let aw = small_w(&g.age).min(t.w / 2);
+    l.items.push(text(
+        Rect::new(t.x + 34, t.y + 11, t.w - 34 - 12 - aw - 4, 20),
+        &g.title,
+        Ink::Primary,
+        Font::Heading,
+        Align::Left,
+    ));
+    if aw > 0 {
+        l.items.push(text(
+            Rect::new(t.right() - 12 - aw, t.y + 11, aw, 20),
+            &g.age,
+            Ink::Tertiary,
+            Font::Small,
+            Align::Right,
+        ));
+    }
+    let top = t.y + 40;
+    if g.rows.is_empty() {
+        l.items.push(Item::Wrapped {
+            r: Rect::new(t.x + 12, top, t.w - 24, 34),
+            text: g.note.clone().unwrap_or_else(|| "값 없음".into()),
         });
-        let ring = Rect::new(t.x + (t.w - RING) / 2, t.y + 14, RING, RING);
-        let (five, week) = (find(g, "5시간"), find(g, "주간"));
+        return;
+    }
+    let ringed = &g.rows[..g.rows.len().min(RINGS)];
+    let x0 = t.x + (t.w - ringed.len() as i32 * COL) / 2;
+    for (k, row) in ringed.iter().enumerate() {
+        let cx = x0 + k as i32 * COL;
+        let ring = Rect::new(cx + (COL - RING) / 2, top, RING, RING);
         l.items.push(Item::Ring {
             r: ring,
-            stroke: 7,
-            outer: five.and_then(|r| r.used),
-            outer_level: five.map_or(Level::Unknown, |r| r.level),
-            inner: week.and_then(|r| r.used),
-            inner_level: week.map_or(Level::Unknown, |r| r.level),
+            stroke: 8,
+            used: row.used,
+            level: row.level,
         });
-        l.items.push(Item::Logo {
-            r: Rect::new(ring.x + 28, ring.y + 28, 20, 20),
-            vendor: g.vendor,
-            mono: false,
-        });
+        l.items
+            .push(text(ring, &pct(row), Ink::Primary, Font::Heading, Align::Center));
         l.items.push(text(
-            Rect::new(t.x + 4, t.y + 96, t.w - 8, 18),
-            &g.title,
-            Ink::Primary,
-            Font::Heading,
+            Rect::new(cx, top + RING + 4, COL, 16),
+            row.label,
+            Ink::Secondary,
+            Font::Small,
             Align::Center,
         ));
-        let sub = if g.rows.is_empty() {
-            "값 없음".to_owned()
-        } else {
-            [five, week]
-                .iter()
-                .flatten()
-                .map(|r| pct(r))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
         l.items.push(text(
-            Rect::new(t.x + 4, t.y + 114, t.w - 8, 16),
-            &sub,
+            Rect::new(cx, top + RING + 19, COL, 15),
+            left_or_note(row),
+            Ink::Tertiary,
+            Font::Small,
+            Align::Center,
+        ));
+    }
+    for (k, row) in g.rows[ringed.len()..].iter().enumerate() {
+        l.items.push(text(
+            Rect::new(t.x + 12, top + RING + 40 + k as i32 * EXTRA_H, t.w - 24, 16),
+            &format!("{} {} · {}", row.label, pct(row), left_or_note(row)),
             Ink::Secondary,
             Font::Small,
             Align::Center,
         ));
     }
-    let lines = (groups.len() as i32 + cols - 1) / cols;
-    y += lines * (TILE_H + 8) - 8;
-    l.items.push(text(
-        Rect::new(12, y + 6, WIDTH - 24, 18),
-        "바깥 5시간 · 안쪽 주간",
-        Ink::Tertiary,
-        Font::Small,
-        Align::Center,
-    ));
-    y += 30;
-    let card = Rect::new(12, y, WIDTH - 24, groups.len() as i32 * 40 + 4);
-    l.items.push(Item::Panel {
-        r: card,
-        surface: Surface::Tile,
-    });
-    for (k, g) in groups.iter().enumerate() {
-        let ry = card.y + 2 + k as i32 * 40;
-        if k > 0 {
-            l.items.push(Item::Rule {
-                r: Rect::new(card.x + 12, ry, card.w - 24, 1),
-            });
-        }
-        l.items.push(Item::Logo {
-            r: Rect::new(card.x + 12, ry + 13, 14, 14),
-            vendor: g.vendor,
-            mono: false,
-        });
-        l.items.push(text(
-            Rect::new(card.x + 34, ry, 74, 40),
-            &g.title,
-            Ink::Primary,
-            Font::Body,
-            Align::Left,
-        ));
-        let (x0, x1) = (card.x + 112, card.right() - 12);
-        if g.rows.is_empty() {
-            l.items.push(text(
-                Rect::new(x0, ry, x1 - x0, 40),
-                g.note.as_deref().unwrap_or("값 없음"),
-                Ink::Tertiary,
-                Font::Small,
-                Align::Left,
-            ));
-            continue;
-        }
-        let n = g.rows.len() as i32;
-        let cw = (x1 - x0) / n;
-        for (j, row) in g.rows.iter().enumerate() {
-            // the rings show 5 hours and the week; any other window shows its percent here
-            let value = if matches!(row.label, "5시간" | "주간") {
-                left_or_note(row).to_owned()
-            } else {
-                pct(row)
-            };
-            l.items.push(text(
-                Rect::new(x0 + j as i32 * cw, ry, cw, 40),
-                &format!("{} {value}", row.label),
-                Ink::Secondary,
-                Font::Small,
-                if j as i32 == n - 1 && n > 1 {
-                    Align::Right
-                } else {
-                    Align::Left
-                },
-            ));
-        }
-    }
-    card.bottom()
 }
 
 /// Dots: sections split by hairlines; per window a dot-matrix number, a row of ten dots, and the time left.
@@ -1063,42 +1045,39 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
                 }
             }
             PanelStyle::Rings => {
-                let d = (h - 8).clamp(20, 30);
-                let r = Rect::new(x, (h - d) / 2, d, d);
-                l.items.push(Item::Ring {
-                    r,
-                    stroke: (d / 10).max(2),
-                    outer: five.and_then(|r| r.used),
-                    outer_level: five.map_or(Level::Unknown, |r| r.level),
-                    inner: week.and_then(|r| r.used),
-                    inner_level: week.map_or(Level::Unknown, |r| r.level),
+                // the logo, then the 5-hour and the weekly ring side by side with the number inside
+                l.items.push(Item::Logo {
+                    r: Rect::new(x, (h - 14) / 2, 14, 14),
+                    vendor: g.vendor,
+                    mono: false,
                 });
-                if d >= 26 {
-                    let s = d / 3;
-                    l.items.push(Item::Logo {
-                        r: Rect::new(x + (d - s) / 2, r.y + (d - s) / 2, s, s),
-                        vendor: g.vendor,
-                        mono: false,
+                x += 19;
+                let d = (h - 6).clamp(20, 32);
+                let font = if d >= 26 { Font::Number } else { Font::Tiny };
+                for (k, row) in [five, week].into_iter().enumerate() {
+                    if k > 0 {
+                        x += 4;
+                    }
+                    let r = Rect::new(x, (h - d) / 2, d, d);
+                    l.items.push(Item::Ring {
+                        r,
+                        stroke: if d <= 22 { 2 } else { 3 },
+                        used: row.and_then(|r| r.used),
+                        level: row.map_or(Level::Unknown, |r| r.level),
                     });
+                    let n = row.and_then(|r| r.used).map(|u| format!("{u:.0}")).unwrap_or_default();
+                    l.items.push(text(r, &n, Ink::Primary, font, Align::Center));
+                    x += d;
                 }
-                x += d;
                 if !compact {
-                    let th = (h / 2 - 2).min(14);
                     l.items.push(text(
-                        Rect::new(x + 6, mid - th, 34, th),
-                        &five.map(pct).unwrap_or_default(),
-                        Ink::Primary,
-                        Font::Number,
-                        Align::Left,
-                    ));
-                    l.items.push(text(
-                        Rect::new(x + 6, mid, 34, th),
-                        &week.map(pct).unwrap_or_default(),
+                        Rect::new(x + 7, 0, 40, h),
+                        &left,
                         Ink::Secondary,
                         Font::Tiny,
                         Align::Left,
                     ));
-                    x += 40;
+                    x += 47;
                 }
             }
             PanelStyle::Dots => {
@@ -1327,8 +1306,7 @@ mod tests {
                 assert_eq!(l.hit(WIDTH - side(style) - 6, 24), Some(Hit::Close), "{style:?}");
                 assert!(l.drag.contains(40, 20), "{style:?}");
                 let logos = l.items.iter().filter(|i| matches!(i, Item::Logo { .. })).count();
-                let per_tool = if style == PanelStyle::Rings { 2 } else { 1 };
-                assert_eq!(logos, n * per_tool, "{style:?} {n}");
+                assert_eq!(logos, n, "{style:?} {n}");
                 // nothing shows a dash for a reset window
                 for item in &l.items {
                     if let Item::Text { text, .. } | Item::DotText { text, .. } = item {
@@ -1461,21 +1439,21 @@ mod tests {
                         );
                     }
                 }
-                let cells = full
-                    .items
-                    .iter()
-                    .filter(|i| matches!(i, Item::Logo { .. } | Item::Ring { .. }))
-                    .filter(|i| style != PanelStyle::Rings || matches!(i, Item::Ring { .. }))
-                    .count();
+                let cells = full.items.iter().filter(|i| matches!(i, Item::Logo { .. })).count();
                 assert_eq!(
                     cells, 3,
                     "{style:?}: agy's other groups and empty accounts are left out"
                 );
+                let times: Vec<&str> = groups
+                    .iter()
+                    .flat_map(|g| &g.rows)
+                    .map(|r| r.countdown.as_str())
+                    .collect();
                 assert!(
                     small
                         .items
                         .iter()
-                        .all(|i| !matches!(i, Item::Text { font: Font::Tiny, .. }) || style == PanelStyle::Rings),
+                        .all(|i| !matches!(i, Item::Text { text, .. } if times.contains(&text.as_str()))),
                     "{style:?}: compact drops the time left"
                 );
             }
@@ -1503,6 +1481,76 @@ mod tests {
                 assert!(gap_x + gap_w <= r.right() - 10, "the label gap stays inside the frame");
             }
         }
+    }
+
+    #[test]
+    fn rings_stand_side_by_side_with_their_percent_and_name() {
+        let ui = UiConfig {
+            style: PanelStyle::Rings,
+            ..UiConfig::default()
+        };
+        // Claude (5 hours, week), OpenCode (5 hours, week, month), one with a single window, one with none
+        let mut none = group("Empty", 0);
+        none.note = Some("아직 조회 안 함".into());
+        let gs = [group("Claude", 2), group("OpenCode Go", 3), group("One", 1), none];
+        let l = layout(&input(&gs, Tab::Usage, &ui));
+        inside(&l, WIDTH);
+        let rings: Vec<Rect> = l
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Ring { r, .. } => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rings.len(), 2 + 2 + 1, "two rings at most per tool");
+        let tiles: Vec<Rect> = l
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Panel {
+                    r,
+                    surface: Surface::Tile,
+                } => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tiles.len(), 4);
+        for (i, a) in rings.iter().enumerate() {
+            assert!(
+                tiles
+                    .iter()
+                    .any(|t| a.x >= t.x + 4 && a.right() <= t.right() - 4 && a.bottom() < t.bottom()),
+                "{a:?} inside a tile"
+            );
+            for b in &rings[i + 1..] {
+                assert!(a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y, "{a:?} {b:?}");
+            }
+            // the percent sits inside its ring, and "100%" (about 32-34 px in the heading face) fits its hole
+            assert!(
+                l.items
+                    .iter()
+                    .any(|i| matches!(i, Item::Text { r, font: Font::Heading, .. } if r == a))
+            );
+            assert!(a.w - 2 * 8 > 36, "{a:?}");
+        }
+        let texts: Vec<&str> = l
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for want in ["78%", "49%", "5시간", "주간", "55m", "5d 8h", "월간 3% · 28d 23h"] {
+            assert!(texts.contains(&want), "{want} in {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.contains("바깥")), "no legend needed");
+        assert!(
+            l.items
+                .iter()
+                .any(|i| matches!(i, Item::Wrapped { text, .. } if text == "아직 조회 안 함"))
+        );
     }
 
     #[test]

@@ -513,24 +513,20 @@ pub fn shape(c: &mut Canvas, item: &Item, t: &Theme, bx: impl Fn(&Rect) -> Box2,
             let tint = (*mono || logo::is_mono(*vendor)).then_some(ink);
             c.logo(bx(r), *vendor, tint);
         }
-        Item::Ring {
-            r,
-            stroke,
-            outer,
-            outer_level,
-            inner,
-            inner_level,
-        } => {
+        Item::Ring { r, stroke, used, level } => {
             let b = bx(r);
-            let d = b.w();
             let sw = f64::from(*stroke) * s;
-            let (cx, cy) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
-            let ro = d / 2.0 - sw / 2.0 - d * 0.03;
-            let ri = ro - sw - (d * 0.04).max(1.5 * s);
-            for (rad, used, level) in [(ro, outer, outer_level), (ri, inner, inner_level)] {
-                let track = t.ring_track(if used.is_some() { *level } else { Level::Unknown });
-                c.ring((cx, cy), rad, sw, used.map(|u| u / 100.0), t.level(*level), track);
-            }
+            // half a pixel in from the box: room for the edge's smoothing, and the most room inside for the number
+            let rad = b.w() / 2.0 - sw / 2.0 - 0.5 * s;
+            let track = t.ring_track(if used.is_some() { *level } else { Level::Unknown });
+            c.ring(
+                ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0),
+                rad,
+                sw,
+                used.map(|u| u / 100.0),
+                t.level(*level),
+                track,
+            );
         }
         Item::DotBar { r, used, level, count } => {
             let b = bx(r);
