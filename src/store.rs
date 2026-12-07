@@ -42,6 +42,9 @@ pub struct State {
     /// `statusLine` that `setup claude` replaced, per Claude account id (`null` = there was none).
     #[serde(default)]
     pub claude_previous_statusline: BTreeMap<String, serde_json::Value>,
+    /// The exact `statusLine` that `setup claude` wrote; `--undo` touches only that.
+    #[serde(default)]
+    pub claude_installed_statusline: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub pruned_day: Option<String>,
 }
@@ -77,9 +80,9 @@ impl Store {
         lock.lock()?;
         Ok(Locked {
             dir: &self.dir,
+            latest: read_json(&self.dir.join("latest.json"))?,
+            state: read_json(&self.dir.join("state.json"))?,
             _lock: lock,
-            latest: read_json(&self.dir.join("latest.json")),
-            state: read_json(&self.dir.join("state.json")),
         })
     }
 }
@@ -147,23 +150,53 @@ impl Locked<'_> {
     }
 }
 
-fn read_json<T: Default + DeserializeOwned>(path: &Path) -> T {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            eprintln!("headroom: {} is unreadable ({e}); starting over", path.display());
-            T::default()
-        }),
-        Err(_) => T::default(),
+/// A missing file is empty. A file that cannot be read right now (another program holds it) is an error — starting
+/// empty would overwrite saved state on the next write. A file that is not valid JSON is moved aside, not lost.
+fn read_json<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let aside = path.with_extension(format!("bad-{}", time::now_ms()));
+            fs::rename(path, &aside)?;
+            eprintln!(
+                "headroom: {} was not valid JSON ({e}); moved to {}",
+                path.display(),
+                aside.display()
+            );
+            Ok(T::default())
+        }
     }
 }
 
-/// Temp file, then rename — readers never see half a file.
+/// Temp file, then rename — readers never see half a file. The rename is retried briefly because a virus scanner
+/// or indexer can hold the target for a moment on Windows.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(io::Error::other)?)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    replace_file(&tmp, path)
+}
+
+/// Moves `tmp` over `path`, retrying briefly; removes `tmp` if it still fails.
+pub fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(tmp);
+                return Err(e);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +247,22 @@ mod tests {
         let newest = l.latest.samples.values().next().unwrap();
         assert_eq!((newest.t, newest.used_percent), (t0 + 80_000, 12.0));
         assert_eq!(lines(tmp.path()), 4);
+    }
+
+    #[test]
+    fn invalid_json_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        fs::write(tmp.path().join("state.json"), "{ half").unwrap();
+        let l = store.lock().unwrap();
+        assert!(l.state.codex_cursor.is_empty());
+        drop(l);
+        let aside: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("state.bad-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
     }
 
     #[test]

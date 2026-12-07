@@ -21,10 +21,9 @@ pub fn scan(home: &Path, account: &str, since_ms: i64) -> Vec<Sample> {
     walk(&home.join("sessions"), 0, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
     let mut out = Vec::new();
-    for (path, mtime_ms) in files.into_iter().take(MAX_FILES) {
-        if mtime_ms < since_ms {
-            break; // newest first: nothing below this is newer than the cursor
-        }
+    // Modification times only pick the newest files; the event time decides what is new (a file's time can lag
+    // behind the events in it).
+    for (path, _) in files.into_iter().take(MAX_FILES) {
         if let Ok(text) = read_tail(&path, TAIL_BYTES) {
             out.extend(parse_lines(&text, account).into_iter().filter(|s| s.t > since_ms));
         }
@@ -51,8 +50,9 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<(PathBuf, i64)>) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("rollout-") && name.ends_with(".jsonl") {
-            let mtime = meta
-                .modified()
+            // The directory listing's time is stale for a file Codex still has open; ask the file itself.
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
                 .ok()
                 .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_millis() as i64);

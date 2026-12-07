@@ -42,6 +42,8 @@ pub fn is_ours(v: &Value) -> bool {
 pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<Outcome, String> {
     let settings = dir.join("settings.json");
     let id = paths::folder_id(dir);
+    // Held from reading settings.json to the last write, so two runs cannot interleave.
+    let mut l = store.lock().map_err(|e| e.to_string())?;
     let mut root = read_settings(&settings)?;
     let before = root.get("statusLine").cloned();
     let outcome = |after: Option<Value>, changed: bool, message: &str| Outcome {
@@ -64,13 +66,11 @@ pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<O
                     "바꿀 내용입니다. 적용하려면 --apply 를 붙이세요.",
                 ));
             }
-            {
-                let mut l = store.lock().map_err(|e| e.to_string())?;
-                l.state
-                    .claude_previous_statusline
-                    .insert(id, before.clone().unwrap_or(Value::Null));
-                l.save_state().map_err(|e| e.to_string())?;
-            }
+            l.state
+                .claude_previous_statusline
+                .insert(id.clone(), before.clone().unwrap_or(Value::Null));
+            l.state.claude_installed_statusline.insert(id, new.clone());
+            l.save_state().map_err(|e| e.to_string())?;
             backup(&settings)?;
             root.insert("statusLine".to_owned(), new.clone());
             write_settings(&settings, &root)?;
@@ -81,14 +81,19 @@ pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<O
             ))
         }
         Action::Undo => {
-            match &before {
-                None => return Err("상태줄 설정이 없어 되돌릴 것이 없습니다.".to_owned()),
-                Some(v) if !is_ours(v) => {
-                    return Err("지금 상태줄이 headroom 것이 아니라서 건드리지 않습니다.".to_owned());
+            let Some(current) = &before else {
+                return Err("상태줄 설정이 없어 되돌릴 것이 없습니다.".to_owned());
+            };
+            match l.state.claude_installed_statusline.get(&id) {
+                Some(installed) if installed == current => {}
+                Some(_) => return Err("상태줄이 headroom이 넣은 그대로가 아니라서 건드리지 않습니다.".to_owned()),
+                None => {
+                    return Err(format!(
+                        "headroom이 이 폴더에 상태줄을 넣은 기록이 없습니다. 원래 파일은 {} 에 있습니다.",
+                        settings.with_file_name("settings.json.headroom-backup").display()
+                    ));
                 }
-                _ => {}
             }
-            let mut l = store.lock().map_err(|e| e.to_string())?;
             let after = match l.state.claude_previous_statusline.get(&id) {
                 Some(prev) if !prev.is_null() => {
                     root.insert("statusLine".to_owned(), prev.clone());
@@ -101,6 +106,7 @@ pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<O
             };
             write_settings(&settings, &root)?;
             l.state.claude_previous_statusline.remove(&id);
+            l.state.claude_installed_statusline.remove(&id);
             l.save_state().map_err(|e| e.to_string())?;
             Ok(outcome(after, true, "되돌렸습니다."))
         }
@@ -137,10 +143,7 @@ fn write_settings(path: &Path, root: &Map<String, Value>) -> Result<(), String> 
     }
     let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    crate::store::replace_file(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -213,6 +216,18 @@ mod tests {
             claude(&dir, Path::new(EXE), Action::Undo, &store).is_err(),
             "not ours any more"
         );
+    }
+
+    #[test]
+    fn undo_leaves_a_status_line_the_user_changed_after_apply() {
+        let (_tmp, dir, store) = setup();
+        claude(&dir, Path::new(EXE), Action::Apply, &store).unwrap();
+        let theirs =
+            json!({"statusLine": {"type": "command", "command": "python C:/tools/headroom-theme.py statusline"}});
+        fs::write(dir.join("settings.json"), theirs.to_string()).unwrap();
+        assert!(claude(&dir, Path::new(EXE), Action::Undo, &store).is_err());
+        let now: Value = serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(now, theirs);
     }
 
     #[test]

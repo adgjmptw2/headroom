@@ -146,12 +146,11 @@ fn statusline() {
 fn status(as_json: bool, offline: bool, refresh: bool) -> Result<(), String> {
     let cfg = Config::load()?;
     let store = store();
-    let now = time::now_ms();
     let collected = if offline {
         None
     } else {
         let mode = if refresh { AgyMode::Force } else { AgyMode::Auto };
-        Some(collectors::collect(&cfg, &store, now, mode).map_err(|e| e.to_string())?)
+        Some(collectors::collect(&cfg, &store, mode).map_err(|e| e.to_string())?)
     };
     let now = time::now_ms();
     let views = {
@@ -212,7 +211,7 @@ fn vendor_label(v: Vendor) -> &'static str {
 fn scan(force_agy: bool, as_json: bool) -> Result<(), String> {
     let cfg = Config::load()?;
     let mode = if force_agy { AgyMode::Force } else { AgyMode::Auto };
-    let rep = collectors::collect(&cfg, &store(), time::now_ms(), mode).map_err(|e| e.to_string())?;
+    let rep = collectors::collect(&cfg, &store(), mode).map_err(|e| e.to_string())?;
     if as_json {
         println!("{}", serde_json::to_string(&rep).map_err(|e| e.to_string())?);
     } else {
@@ -229,7 +228,11 @@ fn scan(force_agy: bool, as_json: bool) -> Result<(), String> {
 fn setup_claude(dir: Option<PathBuf>, account: Option<String>, apply: bool, undo: bool) -> Result<(), String> {
     let cfg = Config::load()?;
     let dir = match (dir, account) {
-        (Some(d), _) => d,
+        // `~` is not expanded by cmd, and `.` must become the real folder before it names an account
+        (Some(d), _) => {
+            let d = paths::expand(&d.to_string_lossy());
+            std::path::absolute(&d).unwrap_or(d)
+        }
         (None, Some(name)) => cfg
             .by_name(Vendor::Claude, &name)
             .and_then(|a| a.dir.clone())

@@ -19,7 +19,7 @@ Claude Code · Codex · Antigravity(`agy`)의 요금제 한도(5시간 · 주간
 |---|---|---|
 | Claude Code | 상태줄 명령의 stdin JSON `rate_limits.five_hour` · `seven_day` (`used_percentage`, `resets_at`) | 공식 문서(statusline). Pro/Max에서 첫 응답 뒤에만 온다. 계정 폴더마다 상태줄을 켜야 한다 — `headroom setup claude`가 바꿀 내용을 보여 주고 켠다. 이미 쓰는 상태줄이 있으면 그 출력을 이어 붙인다 |
 | Codex | `$CODEX_HOME/sessions/**/rollout-*.jsonl`의 `rate_limits` (`primary` = 5시간, `secondary` = 주간, `resets_at` 초) | `limit_id == "codex"`만. 최근 파일 끝부분만 읽는다 |
-| agy | `agy -p "/usage" --output-format json` | 창 없이, 5분 간격, 실패 뒤 2분 쉼, 45초 제한. 여러 계정은 공식 방법이 확인될 때까지 1개만 |
+| agy | `agy usage --json` (공식 하위 명령, 토큰 0, 약 5초) | 창 없이, 5분 간격, 실패 뒤 2분 쉼, 45초 제한. `agy --help`(1.5.25)에 계정 선택 옵션이 없어 계정 1개 |
 
 ## 구조
 

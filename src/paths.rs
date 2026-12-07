@@ -32,9 +32,15 @@ pub fn expand(s: &str) -> PathBuf {
     }
 }
 
-/// Stable id for a config folder: backslashes, no trailing separator, lower case (Windows paths ignore case).
+/// Stable id for a config folder: absolute, backslashes, no trailing separator, lower case (Windows paths ignore
+/// case). A relative `CLAUDE_CONFIG_DIR=.claude` in two folders is two accounts, so it is made absolute first.
 pub fn folder_id(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('/', "\\");
+    let abs = if p.is_relative() {
+        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+    } else {
+        p.to_path_buf()
+    };
+    let s = abs.to_string_lossy().replace('/', "\\");
     s.trim_end_matches('\\').to_lowercase()
 }
 
@@ -46,6 +52,11 @@ mod tests {
     fn folder_ids_match_across_spellings() {
         assert_eq!(folder_id(Path::new("C:/Users/Me/.claude/")), "c:\\users\\me\\.claude");
         assert_eq!(folder_id(Path::new("c:\\users\\ME\\.claude")), "c:\\users\\me\\.claude");
+        let rel = folder_id(Path::new(".claude"));
+        assert!(
+            rel.len() > ".claude".len() && rel.ends_with("\\.claude"),
+            "relative folders become absolute"
+        );
     }
 
     #[test]

@@ -36,22 +36,30 @@ pub struct AgyRun {
 }
 
 /// Reads new Codex log events for every Codex account, then `agy usage` if asked or due.
-/// The store lock is not held while agy runs (it takes seconds and status lines must not wait).
-pub fn collect(cfg: &Config, store: &Store, now_ms: i64, agy_mode: AgyMode) -> std::io::Result<Report> {
+/// The store lock is held only to read cursors and to write results — never while reading logs or running agy —
+/// because Claude status lines wait on it.
+pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Result<Report> {
     let mut rep = Report::default();
+    let cursors = store.lock()?.state.codex_cursor.clone();
+    let scans: Vec<_> = cfg
+        .of(Vendor::Codex)
+        .filter_map(|acc| {
+            let since = cursors.get(&acc.id).copied().unwrap_or(0);
+            Some((acc.id.clone(), codex::scan(acc.dir.as_ref()?, &acc.id, since)))
+        })
+        .collect();
     let agy_exe = {
         let mut l = store.lock()?;
-        for acc in cfg.of(Vendor::Codex) {
-            let Some(dir) = &acc.dir else {
-                continue;
-            };
-            let since = l.state.codex_cursor.get(&acc.id).copied().unwrap_or(0);
-            let samples = codex::scan(dir, &acc.id, since);
-            if let Some(newest) = samples.iter().map(|s| s.t).max() {
-                rep.codex_new += l.record(&samples)?;
-                l.state.codex_cursor.insert(acc.id.clone(), newest);
+        for (id, samples) in scans {
+            // another process may have moved the cursor while we were reading
+            let since = l.state.codex_cursor.get(&id).copied().unwrap_or(0);
+            let fresh: Vec<_> = samples.into_iter().filter(|s| s.t > since).collect();
+            if let Some(newest) = fresh.iter().map(|s| s.t).max() {
+                rep.codex_new += l.record(&fresh)?;
+                l.state.codex_cursor.insert(id, newest);
             }
         }
+        let now_ms = time::now_ms();
         let run = match agy_mode {
             AgyMode::Skip => false,
             AgyMode::Force => !agy::running(&l.state, now_ms),
@@ -63,15 +71,18 @@ pub fn collect(cfg: &Config, store: &Store, now_ms: i64, agy_mode: AgyMode) -> s
         }
         l.save_state()?;
         l.prune(now_ms)?;
-        exe
+        exe.map(|e| (e, now_ms))
     };
-    if let Some(exe) = agy_exe {
+    if let Some((exe, stamp)) = agy_exe {
         let start = Instant::now();
         let result = agy::run(&exe).and_then(|bytes| agy::parse(&bytes, time::now_ms()));
         let ms = start.elapsed().as_millis() as u64;
         let mut l = store.lock()?;
         let finished = time::now_ms();
-        l.state.agy_started = None;
+        // Only our own marker: a later run may have started after ours timed out.
+        if l.state.agy_started == Some(stamp) {
+            l.state.agy_started = None;
+        }
         rep.agy = Some(match result {
             Ok(samples) => {
                 let new = l.record(&samples)?;
