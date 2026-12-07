@@ -15,6 +15,20 @@ type Pair<'a> = (Option<&'a Sample>, Option<&'a Sample>);
 
 /// `5h/7d · Claude 60/36% (14:28 바닥) · GPT 14/40% · Gemini 5/27%` — a warning sits next to its own tool.
 pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String, Vec<Sample>>, now_ms: i64) -> String {
+    let parts = parts(cfg, latest, history, now_ms);
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("5h/7d · {}", parts.join(" · "))
+}
+
+/// One `Claude 60/36% (14:28 바닥)` per tool account (also the tray tooltip lines).
+pub fn parts(
+    cfg: Option<&Config>,
+    latest: &Latest,
+    history: &BTreeMap<String, Vec<Sample>>,
+    now_ms: i64,
+) -> Vec<String> {
     // (vendor, account, group) → (5h, weekly)
     let mut rows: BTreeMap<(Vendor, String, String), Pair> = BTreeMap::new();
     for s in latest.samples.values() {
@@ -69,10 +83,7 @@ pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String,
         }
         parts.push(part);
     }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!("5h/7d · {}", parts.join(" · "))
+    parts
 }
 
 /// Where the history for the line's forecasts starts: only 5-hour windows that are still live need it.

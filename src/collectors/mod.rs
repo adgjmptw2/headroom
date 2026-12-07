@@ -65,7 +65,8 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
         let run = match agy_mode {
             AgyMode::Skip => false,
             AgyMode::Force => !agy::running(&l.state, now_ms),
-            AgyMode::Auto => agy::due(&l.state, now_ms),
+            // during a game agy waits (only process names are looked at)
+            AgyMode::Auto => agy::due(&l.state, now_ms) && !crate::game_guard::game_running(),
         };
         let exe = cfg.agy_exe.clone().filter(|_| run);
         if exe.is_some() {

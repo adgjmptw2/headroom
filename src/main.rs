@@ -56,6 +56,8 @@ enum Cmd {
     },
     /// Show config and data paths
     Config,
+    /// Start the notification-area icon (headroom-tray.exe next to this program)
+    Tray,
     /// How well the forecast did on windows that have already reset
     Stats {
         /// Replay stored history and score the forecasts
@@ -105,6 +107,7 @@ fn main() -> ExitCode {
                 },
         } => setup_claude(dir, account, apply, undo),
         Cmd::Config => show_config(),
+        Cmd::Tray => start_tray(),
         Cmd::Stats {
             accuracy: _,
             days,
@@ -407,6 +410,24 @@ fn setup_claude(dir: Option<PathBuf>, account: Option<String>, apply: bool, undo
         println!("  statusLine 다음: {}", show(&o.after));
     }
     println!("{}", o.message);
+    Ok(())
+}
+
+fn start_tray() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let tray = exe.with_file_name(if cfg!(windows) {
+        "headroom-tray.exe"
+    } else {
+        "headroom-tray"
+    });
+    if !tray.is_file() {
+        return Err(format!(
+            "{} 이 없습니다 (cargo install --path . 로 함께 설치됩니다)",
+            tray.display()
+        ));
+    }
+    proc::spawn_detached(&mut std::process::Command::new(tray)).map_err(|e| e.to_string())?;
+    println!("트레이를 켰습니다. 이미 켜져 있으면 그대로 둡니다.");
     Ok(())
 }
 

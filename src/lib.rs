@@ -6,6 +6,7 @@
 pub mod accuracy;
 pub mod collectors;
 pub mod config;
+pub mod game_guard;
 pub mod line;
 pub mod model;
 pub mod paths;
@@ -15,3 +16,4 @@ pub mod report;
 pub mod setup;
 pub mod store;
 pub mod time;
+pub mod tray_view;

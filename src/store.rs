@@ -25,7 +25,7 @@ pub struct Latest {
     pub samples: BTreeMap<String, Sample>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     /// Newest Codex log event already read, per account id (epoch ms).
     #[serde(default)]
