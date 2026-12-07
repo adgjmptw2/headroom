@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Sample;
+use crate::identity::Login;
+use crate::model::{Sample, Vendor};
 use crate::time;
 
 pub const KEEP_DAYS: i64 = 30;
 /// The same value again within this gap is not written (the status line fires many times a minute).
 pub const REPEAT_GAP_MS: i64 = 60_000;
+/// How often a login's "last seen" is moved forward (each move rewrites `state.json`).
+const SEEN_EVERY_MS: i64 = 10 * 60_000;
 
 /// Readings this version cannot read (a tool added by a newer version) are kept aside as they are and written back
 /// unchanged: they never make the whole file unreadable (which would move it aside and lose every other tool's newest
@@ -61,6 +64,26 @@ impl Serialize for Latest {
     }
 }
 
+/// A login seen: a Claude account or an agy Google account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoginMeta {
+    pub vendor: Vendor,
+    /// The masked email or display name, shown until the user names it.
+    pub label: String,
+    /// Where it logs in: `claude|<folder id>` or `agy`.
+    pub scope: String,
+    /// When it was last seen logged in (epoch ms, moved at most every [`SEEN_EVERY_MS`]).
+    pub seen: i64,
+}
+
+/// A `.claude.json` when it was last read: its size and change time, and who it said was logged in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified_ms: i64,
+    pub login: Option<Login>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     /// Newest Codex log event already read, per account id (epoch ms).
@@ -93,6 +116,22 @@ pub struct State {
     /// When the status line last started a background `scan` (it refreshes Codex and agy for the line).
     #[serde(default)]
     pub bg_scan_started: Option<i64>,
+    /// Logins seen, by `vendor|id`.
+    #[serde(default)]
+    pub logins: BTreeMap<String, LoginMeta>,
+    /// The login each place is on now: `claude|<folder id>` or `agy` → login id.
+    #[serde(default)]
+    pub active_login: BTreeMap<String, String>,
+    /// `.claude.json` per Claude folder id, so the status line reads it again only when it changed.
+    #[serde(default)]
+    pub claude_json: BTreeMap<String, FileStamp>,
+}
+
+impl State {
+    /// Whether any login was seen at `scope`.
+    pub fn has_logins(&self, scope: &str) -> bool {
+        self.logins.values().any(|m| m.scope == scope)
+    }
 }
 
 pub struct Store {
@@ -200,6 +239,58 @@ impl Locked<'_> {
             write_json(&self.dir.join("latest.json"), &self.latest)?;
         }
         Ok(written)
+    }
+
+    /// `scope` is on `login` now. The readings `scope` had before logins were told apart (account `legacy`) leave
+    /// `latest`, so they never show as one more account; the day files keep them. Returns whether the state changed
+    /// (the caller saves it).
+    pub fn note_login(
+        &mut self,
+        vendor: Vendor,
+        scope: &str,
+        login: &Login,
+        legacy: &str,
+        now: i64,
+    ) -> io::Result<bool> {
+        let key = format!("{}|{}", vendor.as_str(), login.id);
+        let mut changed = false;
+        match self.state.logins.get_mut(&key) {
+            Some(m) => {
+                if m.label != login.label || m.scope != scope {
+                    m.label = login.label.clone();
+                    m.scope = scope.to_owned();
+                    changed = true;
+                }
+                if now - m.seen >= SEEN_EVERY_MS {
+                    m.seen = now;
+                    changed = true;
+                }
+            }
+            None => {
+                self.state.logins.insert(
+                    key,
+                    LoginMeta {
+                        vendor,
+                        label: login.label.clone(),
+                        scope: scope.to_owned(),
+                        seen: now,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if self.state.active_login.get(scope) != Some(&login.id) {
+            self.state.active_login.insert(scope.to_owned(), login.id.clone());
+            changed = true;
+        }
+        let before = self.latest.samples.len();
+        self.latest
+            .samples
+            .retain(|_, s| !(s.vendor == vendor && s.account == legacy));
+        if self.latest.samples.len() != before {
+            write_json(&self.dir.join("latest.json"), &self.latest)?;
+        }
+        Ok(changed)
     }
 
     pub fn save_state(&self) -> io::Result<()> {

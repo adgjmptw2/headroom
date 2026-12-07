@@ -2,9 +2,55 @@
 //! `rate_limits.five_hour` / `rate_limits.seven_day` with `used_percentage` (0–100) and `resets_at` (epoch s).
 //! Present for Pro/Max after the first answer in a session; each window may be missing.
 
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
 use serde_json::Value;
 
+use crate::identity::{self, Login};
 use crate::model::{FIVE_HOUR, Sample, Vendor, WEEKLY, percent};
+use crate::store::{FileStamp, State};
+
+/// Who Claude folder `dir` (id `folder`) is logged in as now, from its `.claude.json` — read again only when the file
+/// changed since last time (its size and change time stay in the state). Returns whether the state changed.
+pub fn login(state: &mut State, dir: &Path, folder: &str) -> (Option<Login>, bool) {
+    let path = identity::claude_json_path(dir);
+    let cached = state.claude_json.get(folder).cloned();
+    let Ok(meta) = fs::metadata(&path) else {
+        // no file: nobody is logged in there
+        let changed = cached.is_some();
+        state.claude_json.remove(folder);
+        return (None, changed);
+    };
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    if let Some(c) = &cached
+        && c.size == meta.len()
+        && c.modified_ms == modified_ms
+    {
+        return (c.login.clone(), false);
+    }
+    // a file being written or held by another program says nothing new: keep who it was, try again next time
+    let Ok(bytes) = fs::read(&path) else {
+        return (cached.and_then(|c| c.login), false);
+    };
+    let Ok(login) = identity::claude_login(&bytes) else {
+        return (cached.and_then(|c| c.login), false);
+    };
+    state.claude_json.insert(
+        folder.to_owned(),
+        FileStamp {
+            size: meta.len(),
+            modified_ms,
+            login: login.clone(),
+        },
+    );
+    (login, true)
+}
 
 pub fn parse_statusline(input: &[u8], account: &str, now_ms: i64) -> Vec<Sample> {
     let Ok(v) = serde_json::from_slice::<Value>(input) else {
@@ -57,6 +103,39 @@ mod tests {
                 ("weekly", 61.0, Some(1_796_900_000))
             ]
         );
+    }
+
+    #[test]
+    fn the_login_is_read_again_only_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude.json");
+        let mut st = State::default();
+        assert_eq!(login(&mut st, dir.path(), "f"), (None, false), "no file");
+        std::fs::write(
+            &file,
+            br#"{"oauthAccount":{"accountUuid":"u-1","emailAddress":"one@x.com"}}"#,
+        )
+        .unwrap();
+        let (a, changed) = login(&mut st, dir.path(), "f");
+        assert!(changed && a.as_ref().unwrap().label == "o…@x.com");
+        assert_eq!(
+            login(&mut st, dir.path(), "f"),
+            (a.clone(), false),
+            "unchanged file: from the state"
+        );
+        // switched with /login: a longer file, so the stamp differs even within the same clock tick
+        std::fs::write(
+            &file,
+            br#"{"oauthAccount":{"accountUuid":"u-22","emailAddress":"two.b@x.com"}}"#,
+        )
+        .unwrap();
+        let (b, changed) = login(&mut st, dir.path(), "f");
+        assert!(changed && b.unwrap().id != a.as_ref().unwrap().id);
+        // half written: keeps the last one it knew
+        std::fs::write(&file, br#"{"oauthAccount":"#).unwrap();
+        assert!(login(&mut st, dir.path(), "f").0.is_some());
+        std::fs::write(&file, br#"{"numStartups":1}"#).unwrap();
+        assert_eq!(login(&mut st, dir.path(), "f").0, None, "logged out");
     }
 
     #[test]

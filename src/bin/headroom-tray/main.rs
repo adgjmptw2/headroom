@@ -34,6 +34,7 @@ mod app {
     use std::sync::mpsc::{self, Sender};
     use std::time::{Duration, Instant};
 
+    use headroom::accounts::Directory;
     use headroom::collectors::{self, AgyMode};
     use headroom::config::{self, Config};
     use headroom::panel_layout::Rect;
@@ -303,7 +304,8 @@ mod app {
         let (latest, state) = (l.latest.clone(), l.state.clone());
         drop(l);
         let views = report::build(&cfg, &latest, &state, &BTreeMap::new(), now);
-        let parts = line::parts(Some(&cfg), &latest, None, now);
+        let people = Directory::new(Some(&cfg), &state);
+        let parts = line::parts(Some(&cfg), &latest, None, now, &people);
         tray_view::build(&views, &parts, now)
     }
 

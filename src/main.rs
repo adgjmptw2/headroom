@@ -6,6 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
+use headroom::accounts::Directory;
 use headroom::accuracy;
 use headroom::collectors::{self, AgyMode};
 use headroom::config::{self, Config};
@@ -14,7 +15,7 @@ use headroom::predict::{self, Confidence, Outlook};
 use headroom::report::{self, AccountView};
 use headroom::setup::{self, Action};
 use headroom::store::Store;
-use headroom::{line, paths, proc, time};
+use headroom::{identity, line, paths, proc, time};
 
 #[derive(Parser)]
 #[command(
@@ -135,21 +136,42 @@ fn statusline() {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
     let now = time::now_ms();
-    let id = paths::folder_id(&config::default_claude_dir());
-    let samples = collectors::claude::parse_statusline(&input, &id, now);
+    let dir = config::default_claude_dir();
+    let id = paths::folder_id(&dir);
+    let mut samples = collectors::claude::parse_statusline(&input, &id, now);
+    let cfg = Config::load().ok();
     let store = store();
     let mut previous = None;
     let mut latest = None;
+    let mut people = None;
     let mut start_scan = false;
     if let Ok(mut l) = store.lock() {
+        // whose limits these are: the account this folder is logged in as now (switched with /login)
+        let (login, mut changed) = collectors::claude::login(&mut l.state, &dir, &id);
+        let scope = identity::claude_scope(&id);
+        match &login {
+            Some(lg) => {
+                for s in &mut samples {
+                    s.account = lg.id.clone();
+                }
+                changed |= l.note_login(Vendor::Claude, &scope, lg, &id, now).unwrap_or(false);
+            }
+            // once logins are told apart, a reading nobody can place would show as one more account
+            None if l.state.has_logins(&scope) => samples.clear(),
+            None => {}
+        }
         if !samples.is_empty() {
             let _ = l.record(&samples);
         }
-        if l.state.bg_scan_started.is_none_or(|t| now - t >= BG_SCAN_EVERY_MS) {
+        let due = l.state.bg_scan_started.is_none_or(|t| now - t >= BG_SCAN_EVERY_MS);
+        if due {
             l.state.bg_scan_started = Some(now);
-            start_scan = l.save_state().is_ok();
+            changed = true;
         }
+        let saved = !changed || l.save_state().is_ok();
+        start_scan = due && saved;
         latest = Some(l.latest.clone());
+        people = Some(Directory::new(cfg.as_ref(), &l.state));
         previous = l
             .state
             .claude_previous_statusline
@@ -168,12 +190,12 @@ fn statusline() {
             lines.push(text);
         }
     }
-    if let Some(latest) = latest {
+    if let (Some(latest), Some(people)) = (latest, people) {
         let history = line::history_since(&latest, now)
             .and_then(|since| store.read_samples(since).ok())
             .map(|s| predict::by_key(&s))
             .unwrap_or_default();
-        let ours = line::compact(Config::load().ok().as_ref(), &latest, &history, now);
+        let ours = line::compact(cfg.as_ref(), &latest, &history, now, &people);
         if !ours.is_empty() {
             lines.push(ours);
         }
@@ -236,12 +258,18 @@ fn status(as_json: bool, offline: bool, refresh: bool) -> Result<(), String> {
 }
 
 fn print_status(views: &[AccountView], now_ms: i64) {
-    for (i, v) in views.iter().enumerate() {
+    for (i, v) in views.iter().filter(|v| !v.hidden).enumerate() {
         if i > 0 {
             println!();
         }
         let dir = v.dir.as_deref().map(|d| format!("  {d}")).unwrap_or_default();
-        println!("{} · {}{dir}", vendor_label(v.vendor), v.name);
+        // the other login of a folder or of agy: its numbers are from when it was last logged in
+        let away = if v.active {
+            ""
+        } else {
+            "  (지금 쓰는 계정 아님)"
+        };
+        println!("{} · {}{dir}{away}", vendor_label(v.vendor), v.name);
         if let Some(n) = &v.note {
             println!("  {n}");
         }

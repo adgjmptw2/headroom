@@ -1155,6 +1155,7 @@ pub(crate) mod tests {
             age: age.into(),
             rows,
             note: None,
+            active: true,
         };
         vec![
             g(

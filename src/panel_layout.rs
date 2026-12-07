@@ -997,9 +997,10 @@ pub fn widget_height(taskbar_h: i32) -> i32 {
 /// (unless `compact`) the 5-hour time left. agy's non-Gemini groups stay in the panel only, to keep the strip short.
 pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyle, style: PanelStyle) -> Layout {
     let mut l = Layout::new(0, h);
+    // only the account logged in now: the other login of a tool cannot be used without switching
     let cells: Vec<&PanelGroup> = groups
         .iter()
-        .filter(|g| !g.rows.is_empty() && !g.title.starts_with("agy:"))
+        .filter(|g| g.active && !g.rows.is_empty() && !g.title.starts_with("agy:"))
         .collect();
     let gap = if cells.len() > 3 { 8 } else { 14 };
     let mut x = 10;
@@ -1264,6 +1265,7 @@ mod tests {
             age: "방금".into(),
             rows: all.into_iter().take(rows).collect(),
             note: None,
+            active: true,
         }
     }
 

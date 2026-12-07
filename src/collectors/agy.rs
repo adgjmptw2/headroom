@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::AGY_ID;
 use crate::model::{Sample, Vendor, percent, window_key};
 use crate::proc;
 use crate::store::State;
@@ -42,15 +41,17 @@ fn command(exe: &Path) -> Command {
     cmd
 }
 
-pub fn run(exe: &Path) -> Result<Vec<u8>, String> {
+/// Runs `agy usage --json`: its output and the process id it ran as (its log names it).
+pub fn run(exe: &Path) -> Result<(Vec<u8>, u32), String> {
     let out = proc::run_hidden(&mut command(exe), None, TIMEOUT)?;
     if out.code != Some(0) {
         return Err(format!("agy usage exited with {:?}", out.code));
     }
-    Ok(out.stdout)
+    Ok((out.stdout, out.pid))
 }
 
-pub fn parse(bytes: &[u8], now_ms: i64) -> Result<Vec<Sample>, String> {
+/// The readings in `agy usage --json` output, as `account`'s.
+pub fn parse(bytes: &[u8], now_ms: i64, account: &str) -> Result<Vec<Sample>, String> {
     let v = payload(bytes).ok_or("agy usage did not print JSON")?;
     if let Some(status) = v
         .get("status")
@@ -90,7 +91,7 @@ pub fn parse(bytes: &[u8], now_ms: i64) -> Result<Vec<Sample>, String> {
             out.push(Sample {
                 t: now_ms,
                 vendor: Vendor::Agy,
-                account: AGY_ID.to_owned(),
+                account: account.to_owned(),
                 window: window_key(window_minutes(b.get("window").and_then(Value::as_str))),
                 group: group.map(str::to_owned),
                 used_percent: percent((1.0 - rem) * 100.0),
@@ -142,7 +143,7 @@ mod tests {
 
     #[test]
     fn reads_started_windows() {
-        let s = parse(FIXTURE, 5).unwrap();
+        let s = parse(FIXTURE, 5, "agy").unwrap();
         let got: Vec<_> = s
             .iter()
             .map(|x| (x.group.as_deref().unwrap(), x.window.as_str(), x.used_percent))
@@ -159,12 +160,12 @@ mod tests {
 
     #[test]
     fn errors_and_noise() {
-        assert!(parse(br#"{"status":"ERROR"}"#, 0).is_err());
-        assert!(parse(b"oops", 0).is_err());
+        assert!(parse(br#"{"status":"ERROR"}"#, 0, "agy").is_err());
+        assert!(parse(b"oops", 0, "agy").is_err());
         let noisy = [b"warning: update available\n".as_slice(), FIXTURE].concat();
         let one_line: Vec<u8> = noisy.iter().copied().filter(|&c| c != b'\r').collect();
         // the fixture is one JSON line, so the last-line fallback finds it
-        assert_eq!(parse(&one_line, 0).unwrap().len(), 2);
+        assert_eq!(parse(&one_line, 0, "id:1").unwrap()[0].account, "id:1");
         assert_eq!(window_minutes(Some("5h")), Some(300));
         assert_eq!(window_minutes(Some("weekly")), Some(10_080));
         assert_eq!(window_minutes(Some("h")), None);

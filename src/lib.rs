@@ -3,10 +3,12 @@
 //! Reads only local files and official channels: the Claude Code status line input, Codex session logs and
 //! `agy usage --json`. It never opens credential files and never sends model requests to measure usage.
 
+pub mod accounts;
 pub mod accuracy;
 pub mod collectors;
 pub mod config;
 pub mod game_guard;
+pub mod identity;
 pub mod line;
 pub mod model;
 pub mod panel_layout;

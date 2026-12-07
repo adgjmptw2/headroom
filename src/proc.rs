@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 pub struct Output {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    /// The process id it ran as.
+    pub pid: u32,
 }
 
 /// `CREATE_NO_WINDOW` — no console flashes on the user's screen. Also makes our own stdin/stdout/stderr
@@ -67,6 +69,7 @@ pub fn run_hidden(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let pid = child.id();
     let job = job::Job::for_child(&child);
     if let (Some(input), Some(mut w)) = (stdin, child.stdin.take()) {
         let data = input.to_vec();
@@ -106,6 +109,7 @@ pub fn run_hidden(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) ->
     Ok(Output {
         code: status.code(),
         stdout,
+        pid,
     })
 }
 

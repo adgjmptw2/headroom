@@ -3,11 +3,12 @@ pub mod claude;
 pub mod codex;
 pub mod opencode;
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{AGY_ID, Config};
+use crate::identity::{self, AGY_SCOPE};
 use crate::model::Vendor;
 use crate::store::Store;
 use crate::time;
@@ -82,7 +83,10 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
     };
     if let Some((exe, stamp)) = agy_exe {
         let start = Instant::now();
-        let result = agy::run(&exe).and_then(|bytes| agy::parse(&bytes, time::now_ms()));
+        let since = SystemTime::now();
+        // who it signed in as: its own log names its process id and the account
+        let result =
+            agy::run(&exe).map(|(bytes, pid)| (bytes, identity::agy_login(&identity::agy_log_dir(), pid, since)));
         let ms = start.elapsed().as_millis() as u64;
         let mut l = store.lock()?;
         let finished = time::now_ms();
@@ -90,8 +94,20 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
         if l.state.agy_started == Some(stamp) {
             l.state.agy_started = None;
         }
+        let result = result.and_then(|(bytes, login)| {
+            let account = match &login {
+                Some(lg) => lg.id.clone(),
+                // once logins are told apart, a reading nobody can place would show as one more account
+                None if l.state.has_logins(AGY_SCOPE) => return Err("어느 계정인지 확인하지 못함".to_owned()),
+                None => AGY_ID.to_owned(),
+            };
+            Ok((agy::parse(&bytes, finished, &account)?, login))
+        });
         rep.agy = Some(match result {
-            Ok(samples) => {
+            Ok((samples, login)) => {
+                if let Some(lg) = &login {
+                    l.note_login(Vendor::Agy, AGY_SCOPE, lg, AGY_ID, finished)?;
+                }
                 let new = l.record(&samples)?;
                 l.state.agy_last_ok = Some(finished);
                 l.state.agy_error = None;

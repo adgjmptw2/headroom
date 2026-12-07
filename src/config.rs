@@ -20,6 +20,12 @@
 //! [opencode]
 //! enabled = true
 //! # auth = "~/.local/share/opencode/auth.json"
+//!
+//! [[account]]                # a name for an account, or hide it (the tray's 계정 tab writes these)
+//! vendor = "claude"
+//! id = "id:1a2b3c4d5e6f"     # a login (see `identity`), a folder id, `agy` or `opencode`
+//! name = "회사"
+//! hidden = false
 //! ```
 //!
 //! Without the file (or without a section) each vendor has one `default` account: `CLAUDE_CONFIG_DIR` or
@@ -28,7 +34,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::Vendor;
 use crate::paths;
@@ -47,6 +53,20 @@ struct FileCfg {
     agy: Option<AgyEntry>,
     #[serde(default)]
     opencode: Option<OpenCodeEntry>,
+    #[serde(default)]
+    account: Vec<AccountEntry>,
+}
+
+/// The user's name for one account, and whether it is hidden.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountEntry {
+    pub vendor: Vendor,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +113,8 @@ pub struct Config {
     pub agy_exe: Option<PathBuf>,
     /// OpenCode's login file, when OpenCode Go is shown.
     pub opencode_auth: Option<PathBuf>,
+    /// The user's names and hidden flags (`[[account]]`).
+    pub overrides: Vec<AccountEntry>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -190,6 +212,7 @@ impl Config {
             accounts,
             agy_exe,
             opencode_auth,
+            overrides: file.account,
         })
     }
 

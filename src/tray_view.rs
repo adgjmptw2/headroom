@@ -54,6 +54,8 @@ pub struct PanelGroup {
     pub rows: Vec<PanelRow>,
     /// Why there are no rows.
     pub note: Option<String>,
+    /// Its account is the one logged in now (the taskbar strip shows only these).
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,8 +97,8 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
     let mut rows = Vec::new();
     let mut panel = Vec::new();
     let (mut level, mut fill) = (Level::Unknown, 0.0_f64);
-    for v in views {
-        let many = views.iter().filter(|x| x.vendor == v.vendor).count() > 1;
+    for v in views.iter().filter(|v| !v.hidden) {
+        let many = views.iter().filter(|x| x.vendor == v.vendor && !x.hidden).count() > 1;
         panel.extend(groups(v, many, now_ms));
         let name = match v.vendor {
             Vendor::Claude => "Claude",
@@ -130,6 +132,10 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
             cells.push(cell);
             // an old reading with no reset time says nothing about the window now
             if w.resets_at_s.is_none() && w.stale {
+                continue;
+            }
+            // a login not logged in now cannot be used now: it does not colour the icon
+            if !v.active {
                 continue;
             }
             if w.window == FIVE_HOUR {
@@ -191,6 +197,7 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
                     age: String::new(),
                     rows: Vec::new(),
                     note: None,
+                    active: v.active,
                 };
                 out.push((raw, g, i64::MAX));
                 out.len() - 1
@@ -207,6 +214,7 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
             age: String::new(),
             rows: Vec::new(),
             note: Some(v.note.clone().unwrap_or_else(|| "값 없음".to_owned())),
+            active: v.active,
         }];
     }
     // two groups with the same short name (e.g. "Gemini Pro" and "Gemini Flash") keep the tool's own names
@@ -355,6 +363,8 @@ mod tests {
             windows,
             note: None,
             failed: None,
+            active: true,
+            hidden: false,
         }
     }
 

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::accounts::Directory;
 use crate::config::{Config, folder_name};
 use crate::model::{FIVE_HOUR, Sample, Vendor, WEEKLY};
 use crate::predict::{self, Outlook};
@@ -14,29 +15,36 @@ use crate::time;
 type Pair<'a> = (Option<&'a Sample>, Option<&'a Sample>);
 
 /// `5h/7d · Claude 60/36% (14:28 바닥) · GPT 14/40% · Gemini 5/27%` — a warning sits next to its own tool.
-pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String, Vec<Sample>>, now_ms: i64) -> String {
-    let parts = parts(cfg, latest, Some(history), now_ms);
+pub fn compact(
+    cfg: Option<&Config>,
+    latest: &Latest,
+    history: &BTreeMap<String, Vec<Sample>>,
+    now_ms: i64,
+    people: &Directory,
+) -> String {
+    let parts = parts(cfg, latest, Some(history), now_ms, people);
     if parts.is_empty() {
         return String::new();
     }
     format!("5h/7d · {}", parts.join(" · "))
 }
 
-/// One `Claude 60/36% (14:28 바닥)` per tool account. `history` is for the run-out warning; with `None` only the
-/// numbers are shown (the tray tooltip).
+/// One `Claude 60/36% (14:28 바닥)` per tool account, leaving out hidden accounts and the logins not logged in now.
+/// `history` is for the run-out warning; with `None` only the numbers are shown (the tray tooltip).
 pub fn parts(
     cfg: Option<&Config>,
     latest: &Latest,
     history: Option<&BTreeMap<String, Vec<Sample>>>,
     now_ms: i64,
+    people: &Directory,
 ) -> Vec<String> {
     // (vendor, account, group) → (5h, weekly)
     let mut rows: BTreeMap<(Vendor, String, String), Pair> = BTreeMap::new();
-    for s in latest
-        .samples
-        .values()
-        .filter(|s| matches!(s.window.as_str(), FIVE_HOUR | WEEKLY))
-    {
+    for s in latest.samples.values().filter(|s| {
+        matches!(s.window.as_str(), FIVE_HOUR | WEEKLY)
+            && !people.hidden(s.vendor, &s.account)
+            && people.current(s.vendor, &s.account)
+    }) {
         let e = rows
             .entry((s.vendor, s.account.clone(), s.group.clone().unwrap_or_default()))
             .or_default();
@@ -58,10 +66,13 @@ pub fn parts(
         let mut label = tool_label(*vendor, group);
         if accounts_of(*vendor) > 1 {
             // names only from the user's own file: the made-up "default" depends on each process's environment
-            let name = cfg
-                .filter(|c| c.from_file)
-                .and_then(|c| c.by_id(*vendor, account))
-                .map(|a| a.name.clone())
+            let name = people
+                .name(*vendor, account)
+                .or_else(|| {
+                    cfg.filter(|c| c.from_file)
+                        .and_then(|c| c.by_id(*vendor, account))
+                        .map(|a| a.name.clone())
+                })
                 .unwrap_or_else(|| folder_name(account));
             label = format!("{label}:{name}");
         }
@@ -185,12 +196,13 @@ mod tests {
             latest.samples.insert(r.key(), r.clone());
         }
         let history = predict::by_key(&all);
-        let line = compact(None, &latest, &history, NOW);
+        let none = Directory::default();
+        let line = compact(None, &latest, &history, NOW, &none);
         assert!(line.starts_with("5h/7d · Claude 60/36% ("), "{line}");
         assert!(line.contains(" 바닥) · GPT 0/40% · Gemini 5/27%"), "{line}");
         assert_eq!(line.matches("Claude").count(), 1, "{line}");
         assert_eq!(history_since(&latest, NOW), Some(NOW - 60 * MIN));
-        assert_eq!(compact(None, &Latest::default(), &history, NOW), "");
+        assert_eq!(compact(None, &Latest::default(), &history, NOW, &none), "");
     }
 
     #[test]
@@ -201,11 +213,36 @@ mod tests {
             let r = s(Vendor::Claude, acc, None, FIVE_HOUR, NOW - 20 * MIN, 10.0, reset);
             latest.samples.insert(r.key(), r);
         }
-        let line = compact(None, &latest, &BTreeMap::new(), NOW);
+        let line = compact(None, &latest, &BTreeMap::new(), NOW, &Directory::default());
         assert!(
             line.contains("Claude:.claude 10/-%") && line.contains("Claude:claude-work 10/-%"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn only_the_login_in_use_and_never_a_hidden_one() {
+        use crate::identity::claude_scope;
+        use crate::store::{LoginMeta, State};
+        let reset = NOW + 120 * MIN;
+        let mut latest = Latest::default();
+        let mut st = State::default();
+        for (id, used) in [("id:a", 10.0), ("id:b", 70.0)] {
+            let r = s(Vendor::Claude, id, None, FIVE_HOUR, NOW - 20 * MIN, used, reset);
+            latest.samples.insert(r.key(), r);
+            st.logins.insert(
+                format!("claude|{id}"),
+                LoginMeta {
+                    vendor: Vendor::Claude,
+                    label: "x".into(),
+                    scope: claude_scope("c:\\c"),
+                    seen: NOW,
+                },
+            );
+        }
+        st.active_login.insert(claude_scope("c:\\c"), "id:b".into());
+        let line = compact(None, &latest, &BTreeMap::new(), NOW, &Directory::new(None, &st));
+        assert_eq!(line, "5h/7d · Claude 70/-%");
     }
 
     #[test]
