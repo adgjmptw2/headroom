@@ -151,8 +151,11 @@ fn statusline() {
         let scope = identity::claude_scope(&id);
         match &login {
             Some(lg) => {
+                // a session that has not asked anything since /login still shows the account it had
+                let whose =
+                    collectors::claude::owner(&l.latest, &l.state, &scope, &samples).unwrap_or_else(|| lg.id.clone());
                 for s in &mut samples {
-                    s.account = lg.id.clone();
+                    s.account = whose.clone();
                 }
                 changed |= l.note_login(Vendor::Claude, &scope, lg, &id, now).unwrap_or(false);
             }

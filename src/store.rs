@@ -222,6 +222,15 @@ impl Locked<'_> {
                 if same && (s.t <= prev.t || s.t - prev.t < REPEAT_GAP_MS) {
                     continue;
                 }
+                // Within one window use only goes up: a newer reading that is lower is an older value another session
+                // (another Claude Code window) is still showing. Older readings arriving late stay history.
+                if s.t >= prev.t
+                    && prev.resets_at.is_some()
+                    && prev.resets_at == s.resets_at
+                    && s.used_percent + 0.5 < prev.used_percent
+                {
+                    continue;
+                }
             }
             let mut line = serde_json::to_string(s).map_err(io::Error::other)?;
             line.push('\n');
@@ -443,6 +452,25 @@ mod tests {
         let newest = l.latest.samples.values().next().unwrap();
         assert_eq!((newest.t, newest.used_percent), (t0 + 80_000, 12.0));
         assert_eq!(lines(tmp.path()), 4);
+    }
+
+    #[test]
+    fn a_stale_lower_value_from_another_session_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let t0 = 1_796_400_000_000;
+        let mut l = store.lock().unwrap();
+        // one session asked just now (13 %), another still shows what it saw before (0 %), same window
+        assert_eq!(l.record(&[s(t0, 13.0)]).unwrap(), 1);
+        assert_eq!(l.record(&[s(t0 + 6_000, 0.0)]).unwrap(), 0);
+        assert_eq!(l.record(&[s(t0 + 9_000, 15.0)]).unwrap(), 1);
+        // a new window may start lower
+        let next = Sample {
+            resets_at: Some(1_796_500_000),
+            ..s(t0 + 20_000, 1.0)
+        };
+        assert_eq!(l.record(&[next]).unwrap(), 1);
+        assert_eq!(l.latest.samples.values().next().unwrap().used_percent, 1.0);
     }
 
     #[test]

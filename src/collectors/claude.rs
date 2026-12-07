@@ -10,7 +10,30 @@ use serde_json::Value;
 
 use crate::identity::{self, Login};
 use crate::model::{FIVE_HOUR, Sample, Vendor, WEEKLY, percent};
-use crate::store::{FileStamp, State};
+use crate::store::{FileStamp, Latest, State};
+
+/// Whose readings these are when their reset times are those of a login already seen at `scope`: a Claude Code
+/// session that has not asked anything since `/login` still shows the limits of the account it had, while the folder
+/// already says the new one. Two accounts do not share reset times to the second. `None`: no login matches.
+pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample]) -> Option<String> {
+    if samples.is_empty() || samples.iter().any(|s| s.resets_at.is_none()) {
+        return None;
+    }
+    state
+        .logins
+        .iter()
+        .filter(|(_, m)| m.vendor == Vendor::Claude && m.scope == scope)
+        .filter_map(|(k, _)| k.split_once('|').map(|(_, id)| id))
+        .find(|id| {
+            samples.iter().all(|s| {
+                latest
+                    .samples
+                    .get(&format!("claude|{id}||{}", s.window))
+                    .is_some_and(|p| p.resets_at == s.resets_at)
+            })
+        })
+        .map(str::to_owned)
+}
 
 /// Who Claude folder `dir` (id `folder`) is logged in as now, from its `.claude.json` — read again only when the file
 /// changed since last time (its size and change time stay in the state). Returns whether the state changed.
@@ -136,6 +159,63 @@ mod tests {
         assert!(login(&mut st, dir.path(), "f").0.is_some());
         std::fs::write(&file, br#"{"numStartups":1}"#).unwrap();
         assert_eq!(login(&mut st, dir.path(), "f").0, None, "logged out");
+    }
+
+    #[test]
+    fn a_session_still_showing_the_old_account_is_told_by_its_reset_times() {
+        use crate::store::LoginMeta;
+        let scope = "claude|c:\\u\\.claude";
+        let mut st = State::default();
+        let mut latest = Latest::default();
+        for (id, reset5, reset7) in [("id:old", 1_000, 9_000), ("id:new", 2_000, 8_000)] {
+            st.logins.insert(
+                format!("claude|{id}"),
+                LoginMeta {
+                    vendor: Vendor::Claude,
+                    label: "x".into(),
+                    scope: scope.into(),
+                    seen: 0,
+                },
+            );
+            for (w, r) in [(FIVE_HOUR, reset5), (WEEKLY, reset7)] {
+                let s = Sample {
+                    t: 1,
+                    vendor: Vendor::Claude,
+                    account: id.into(),
+                    window: w.into(),
+                    group: None,
+                    used_percent: 10.0,
+                    resets_at: Some(r),
+                    source: "statusline".into(),
+                };
+                latest.samples.insert(s.key(), s);
+            }
+        }
+        let reading = |r5, r7| {
+            parse_statusline(
+            format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":95,"resets_at":{r5}}},"seven_day":{{"used_percentage":63,"resets_at":{r7}}}}}}}"#).as_bytes(),
+            "folder",
+            5,
+        )
+        };
+        assert_eq!(
+            owner(&latest, &st, scope, &reading(1_000, 9_000)).as_deref(),
+            Some("id:old")
+        );
+        assert_eq!(
+            owner(&latest, &st, scope, &reading(2_000, 8_000)).as_deref(),
+            Some("id:new")
+        );
+        assert_eq!(
+            owner(&latest, &st, scope, &reading(3_000, 9_000)),
+            None,
+            "a new window: the folder's login"
+        );
+        assert_eq!(
+            owner(&latest, &st, "claude|d:\\other", &reading(1_000, 9_000)),
+            None,
+            "another folder"
+        );
     }
 
     #[test]
