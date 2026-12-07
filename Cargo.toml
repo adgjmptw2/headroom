@@ -1,0 +1,8 @@
+[package]
+name = "headroom"
+version = "0.1.0"
+edition = "2024"
+description = "Per-account plan-limit meter and task router for Claude Code, Codex and Antigravity"
+license = "MIT"
+
+[dependencies]
