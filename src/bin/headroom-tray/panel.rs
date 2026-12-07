@@ -81,6 +81,8 @@ struct State {
     pressed: Option<Hit>,
     /// The refresh button was clicked; the loop picks it up.
     refresh: bool,
+    /// The analysis button was clicked; the loop opens the window.
+    analysis: bool,
     /// When it last closed because focus moved away.
     closed_at: Option<Instant>,
     /// Being hidden right now (hiding sends WM_ACTIVATE back).
@@ -237,6 +239,7 @@ impl Panel {
                 tracking: false,
                 pressed: None,
                 refresh: false,
+                analysis: false,
                 closed_at: None,
                 hiding: false,
                 active: false,
@@ -341,6 +344,11 @@ impl Panel {
     /// Whether the refresh button was clicked since the last call.
     pub fn take_refresh(&self) -> bool {
         with(|s| std::mem::take(&mut s.refresh)).unwrap_or(false)
+    }
+
+    /// Whether the analysis button was clicked since the last call.
+    pub fn take_analysis(&self) -> bool {
+        with(|s| std::mem::take(&mut s.analysis)).unwrap_or(false)
     }
 
     /// Whether an account was renamed or hidden since the last call.
@@ -544,6 +552,10 @@ fn act(hwnd: HWND, hit: Hit) {
         edit_account(hwnd, hit);
         return;
     }
+    if hit == Hit::Analysis {
+        with(|s| s.analysis = true);
+        return;
+    }
     let job = with(|s| {
         let mut save = false;
         let mut replace = false;
@@ -588,7 +600,13 @@ fn act(hwnd: HWND, hit: Hit) {
                 s.ui.compact = compact;
                 save = true;
             }
-            Hit::Close | Hit::Rename(_) | Hit::ToggleHidden(_) => {}
+            Hit::Close
+            | Hit::Rename(_)
+            | Hit::ToggleHidden(_)
+            | Hit::Analysis
+            | Hit::Entry(_)
+            | Hit::Limit(_)
+            | Hit::Span(_) => {}
         }
         s.relayout();
         (save.then(|| s.ui.clone()), replace, activate)
@@ -907,7 +925,7 @@ fn covers_monitor(w: HWND) -> bool {
     }
 }
 
-fn dark_for(theme: ThemeChoice) -> bool {
+pub(crate) fn dark_for(theme: ThemeChoice) -> bool {
     match theme {
         ThemeChoice::System => system_dark(),
         ThemeChoice::Dark => true,
@@ -993,11 +1011,30 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
     let (cw, ch) = (px(layout.w, s), px(layout.h, s));
     let mut c = Canvas::new(cw + 2 * m, ch + 2 * m)?;
     c.fill(t.shell, 255);
+    paint(&mut c, &layout.items, s, m, t, hover);
+    // SAFETY: makes GDI finish drawing before the pixels are read.
+    unsafe { GdiFlush() };
+    let card = Box2::of(&Rect::new(0, 0, layout.w, layout.h), s, m);
+    draw::finish_card(
+        &mut c,
+        card,
+        f64::from(panel_layout::radius(st)) * s,
+        s,
+        m,
+        t.border,
+        t.shadow,
+    );
+    Some(c)
+}
+
+/// Draws `items` (layout pixels times `s`, moved in by `m`): surfaces and shapes first, then text.
+pub(crate) fn paint(c: &mut Canvas, items: &[Item], s: f64, m: i32, t: &Theme, hover: Option<Hit>) {
+    let st = t.style;
     let b = |r: &Rect| Box2::of(r, s, m);
     let hairline = s.max(1.0);
     // cards and tiles are filled in slate and rings; dots and terminal draw only their edges
     let filled = matches!(st, PanelStyle::Slate | PanelStyle::Rings);
-    for item in &layout.items {
+    for item in items {
         match item {
             Item::Panel { r, surface } => {
                 let rad = t.card_radius * s;
@@ -1121,12 +1158,26 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
                     c.round(bb, rad, t.tint, 0.08);
                 }
             }
+            Item::Row { r, active, hit } => {
+                let bb = b(r);
+                let rad = if st == PanelStyle::Terminal { 3.0 } else { 9.0 } * s;
+                if *active {
+                    // raised like a card where cards are filled, else marked in the accent colour
+                    if filled {
+                        c.round(bb, rad, t.card, 1.0);
+                    } else {
+                        c.round(bb, rad, t.accent, 0.16);
+                    }
+                } else if hover == Some(*hit) {
+                    c.round(bb, rad, t.tint, 0.06);
+                }
+            }
             Item::Text { .. } | Item::Wrapped { .. } => {}
-            other => draw::shape(&mut c, other, t, b, s, t.text),
+            other => draw::shape(c, other, t, b, s, t.text),
         }
     }
     let f = Fonts::new(st, s);
-    for item in &layout.items {
+    for item in items {
         match item {
             Item::Text {
                 r,
@@ -1190,19 +1241,6 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
             _ => {}
         }
     }
-    // SAFETY: makes GDI finish drawing before the pixels are read.
-    unsafe { GdiFlush() };
-    let card = Box2::of(&Rect::new(0, 0, layout.w, layout.h), s, m);
-    draw::finish_card(
-        &mut c,
-        card,
-        f64::from(panel_layout::radius(st)) * s,
-        s,
-        m,
-        t.border,
-        t.shadow,
-    );
-    Some(c)
 }
 
 #[cfg(test)]

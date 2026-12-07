@@ -5,6 +5,8 @@
 
 pub mod accounts;
 pub mod accuracy;
+pub mod analysis_layout;
+pub mod chart;
 pub mod collectors;
 pub mod config;
 pub mod game_guard;

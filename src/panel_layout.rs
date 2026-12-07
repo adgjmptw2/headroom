@@ -59,6 +59,14 @@ pub enum Hit {
     Rename(usize),
     /// Hide or show the account at this index of `Input::accounts`.
     ToggleHidden(usize),
+    /// Open the analysis window.
+    Analysis,
+    /// Analysis window: the account at this index of its list.
+    Entry(usize),
+    /// Analysis window: the limit window at this index of the chosen account's.
+    Limit(usize),
+    /// Analysis window: how far back the chart reaches.
+    Span(crate::chart::Span),
 }
 
 /// Text colour roles; the window maps them to the theme.
@@ -212,6 +220,12 @@ pub enum Item {
         text: String,
         hit: Hit,
     },
+    /// A row of a list that can be chosen: a background when chosen or under the pointer.
+    Row {
+        r: Rect,
+        active: bool,
+        hit: Hit,
+    },
 }
 
 impl Item {
@@ -234,6 +248,7 @@ impl Item {
             | Item::Choice { r, .. }
             | Item::Switch { r, .. }
             | Item::Action { r, .. }
+            | Item::Row { r, .. }
             | Item::Rule { r } => *r,
         }
     }
@@ -255,7 +270,7 @@ impl Layout {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
-    fn new(w: i32, h: i32) -> Layout {
+    pub fn new(w: i32, h: i32) -> Layout {
         Layout {
             w,
             h,
@@ -285,6 +300,7 @@ const GLYPH_REFRESH: char = '\u{E72C}';
 const GLYPH_PIN: char = '\u{E718}';
 const GLYPH_PINNED: char = '\u{E840}';
 const GLYPH_CLOSE: char = '\u{E8BB}';
+const GLYPH_CHART: char = '\u{E9D2}';
 
 /// Corner radius of the panel card in each style.
 pub fn radius(style: PanelStyle) -> i32 {
@@ -418,12 +434,13 @@ fn chrome(l: &mut Layout, input: &Input) -> i32 {
     };
     let pin = if input.ui.pinned { GLYPH_PINNED } else { GLYPH_PIN };
     let buttons = [
+        (GLYPH_CHART, false, Hit::Analysis),
         (pin, input.ui.pinned, Hit::Pin),
         (GLYPH_REFRESH, input.reading, Hit::Refresh),
         (GLYPH_CLOSE, false, Hit::Close),
     ];
     let right = WIDTH - if st == PanelStyle::Slate { 10 } else { pad };
-    let mut bx = right - 3 * bw - 2 * gap;
+    let mut bx = right - buttons.len() as i32 * (bw + gap) + gap;
     l.drag = Rect::new(0, 0, bx - 4, header);
     for (glyph, on, hit) in buttons {
         let r = Rect::new(bx, (header - bh) / 2, bw, bh);

@@ -210,7 +210,7 @@ fn window_label(window: &str) -> Option<&'static str> {
     }
 }
 
-fn level_of(used: f64) -> Level {
+pub fn level_of(used: f64) -> Level {
     if used >= 85.0 {
         Level::Danger
     } else if used >= 60.0 {

@@ -9,10 +9,11 @@ use headroom::model::Vendor;
 use headroom::panel_layout::{Align, Item, Rect};
 use headroom::tray_view::Level;
 use headroom::ui_config::{BarStyle, PanelStyle};
+use windows_sys::Win32::Foundation::SIZE;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, HDC, HFONT,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE,
+    GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
 use crate::logo;
@@ -352,6 +353,66 @@ impl Canvas {
         });
     }
 
+    /// A straight line from `a` to `b`, `width` wide with round ends, at `opacity`.
+    pub fn line(&mut self, a: (f64, f64), b: (f64, f64), width: f64, rgb: Rgb, opacity: f64) {
+        let half = width / 2.0;
+        let bb = Box2 {
+            x0: a.0.min(b.0) - half - 1.0,
+            y0: a.1.min(b.1) - half - 1.0,
+            x1: a.0.max(b.0) + half + 1.0,
+            y1: a.1.max(b.1) + half + 1.0,
+        };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        self.paint(bb, rgb, |x, y| {
+            let t = if len2 > 0.0 {
+                (((x - a.0) * dx + (y - a.1) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (x - (a.0 + t * dx)).hypot(y - (a.1 + t * dy)) - half;
+            (0.5 - d).clamp(0.0, 1.0) * opacity
+        });
+    }
+
+    /// Connected lines through `pts`.
+    pub fn polyline(&mut self, pts: &[(f64, f64)], width: f64, rgb: Rgb) {
+        for w in pts.windows(2) {
+            self.line(w[0], w[1], width, rgb, 1.0);
+        }
+    }
+
+    /// A dashed line: `dash` drawn, `gap` left out, from `a`.
+    pub fn dashed(&mut self, a: (f64, f64), b: (f64, f64), width: f64, (dash, gap): (f64, f64), rgb: Rgb) {
+        let len = (b.0 - a.0).hypot(b.1 - a.1);
+        if len <= 0.0 || dash <= 0.0 {
+            return;
+        }
+        let at = |d: f64| (a.0 + (b.0 - a.0) * d / len, a.1 + (b.1 - a.1) * d / len);
+        let mut d = 0.0;
+        while d < len {
+            self.line(at(d), at((d + dash).min(len)), width, rgb, 1.0);
+            d += dash + gap;
+        }
+    }
+
+    /// Fills pixel columns `x0..` from `tops[i]` (fractional y) down to `base`, at `opacity`: the area under a curve.
+    pub fn fill_under(&mut self, x0: i32, tops: &[f64], base: f64, rgb: Rgb, opacity: f64) {
+        let (w, h) = (self.w, self.h);
+        let p = self.pixels();
+        for (i, top) in tops.iter().enumerate() {
+            let x = x0 + i as i32;
+            if x < 0 || x >= w || !top.is_finite() || *top >= base {
+                continue;
+            }
+            for y in (top.floor() as i32).max(0)..(base.ceil() as i32).min(h) {
+                let (fy0, fy1) = (f64::from(y), f64::from(y) + 1.0);
+                let cover = (fy1.min(base) - fy0.max(*top)).clamp(0.0, 1.0);
+                over(p, ((y * w + x) * 4) as usize, rgb, cover * opacity);
+            }
+        }
+    }
+
     /// A logo in `b` (square); `tint` replaces its colours (keeping its shape).
     pub fn logo(&mut self, b: Box2, v: Vendor, tint: Option<Rgb>) {
         let n = b.w().round().max(1.0) as usize;
@@ -402,6 +463,22 @@ impl Canvas {
             }
             x += 6.0 * cell;
         }
+    }
+
+    /// Width and height of one line of `text` in `font`, pixels.
+    pub fn measure(&self, text: &str, font: HFONT) -> (f64, f64) {
+        if text.is_empty() {
+            return (0.0, 0.0);
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        // SAFETY: measures in our own DC with a font that outlives the call.
+        unsafe {
+            let old = SelectObject(self.dc, font);
+            GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            SelectObject(self.dc, old);
+        }
+        (f64::from(sz.cx), f64::from(sz.cy))
     }
 
     /// One line (or `flags` with DT_WORDBREAK for more) in `r` (physical pixels).

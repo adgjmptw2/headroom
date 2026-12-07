@@ -189,6 +189,15 @@ impl Store {
     /// Every stored reading at or after `since_ms`, oldest first. Day files are append-only, so no lock is needed;
     /// a half-written last line (another process is appending) is skipped.
     pub fn read_samples(&self, since_ms: i64) -> io::Result<Vec<Sample>> {
+        let mut out = Vec::new();
+        self.for_each_sample(since_ms, |s| out.push(s))?;
+        out.sort_by_key(|s| s.t);
+        Ok(out)
+    }
+
+    /// Calls `f` with every stored reading at or after `since_ms`, a day file at a time (in file order within a day):
+    /// only one day is in memory at once. A day file removed meanwhile (pruned) is skipped.
+    pub fn for_each_sample(&self, since_ms: i64, mut f: impl FnMut(Sample)) -> io::Result<()> {
         let first_day = time::day_of(since_ms);
         let mut days: Vec<PathBuf> = match fs::read_dir(self.dir.join("samples")) {
             Ok(rd) => rd
@@ -200,23 +209,24 @@ impl Store {
                             .is_some_and(|d| d.len() == 10 && d >= first_day.as_str())
                 })
                 .collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         days.sort();
-        let mut out = Vec::new();
         for day in days {
             // Bytes, line by line: a half-written line may end inside a multi-byte character.
-            let bytes = fs::read(&day)?;
-            out.extend(
-                bytes
-                    .split(|&b| b == b'\n')
-                    .filter_map(|l| serde_json::from_slice::<Sample>(l).ok())
-                    .filter(|s| s.t >= since_ms && s.sane()),
-            );
+            let bytes = match fs::read(&day) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            bytes
+                .split(|&b| b == b'\n')
+                .filter_map(|l| serde_json::from_slice::<Sample>(l).ok())
+                .filter(|s| s.t >= since_ms && s.sane())
+                .for_each(&mut f);
         }
-        out.sort_by_key(|s| s.t);
-        Ok(out)
+        Ok(())
     }
 }
 

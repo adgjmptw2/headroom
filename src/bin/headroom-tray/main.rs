@@ -6,6 +6,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod analysis;
+#[cfg(windows)]
 mod dialog;
 #[cfg(windows)]
 mod draw;
@@ -61,6 +63,7 @@ mod app {
     /// Read the tools this often (Codex logs; agy only when its own 5-minute cooldown allows, never during a game).
     const READ_EVERY: Duration = Duration::from_secs(120);
     const REFRESH: &str = "refresh";
+    const ANALYSIS: &str = "analysis";
     const QUIT: &str = "quit";
 
     /// A tray mouse event the loop acts on.
@@ -178,6 +181,8 @@ mod app {
                 if id == REFRESH {
                     start_read(&work, AgyMode::Force);
                     read = Instant::now();
+                } else if id == ANALYSIS && !crate::dialog::is_open() {
+                    crate::analysis::open(&ui);
                 }
             }
             // clicks on the icon or the strip while a name dialog was open: not acted on afterwards
@@ -215,6 +220,9 @@ mod app {
             if panel.as_ref().is_some_and(Panel::take_reshow) {
                 start_show(&work);
                 shown = Instant::now();
+            }
+            if panel.as_ref().is_some_and(Panel::take_analysis) {
+                crate::analysis::open(&ui);
             }
             if panel.as_ref().is_some_and(Panel::take_refresh) {
                 start_read(&work, AgyMode::Force);
@@ -259,11 +267,13 @@ mod app {
                 {
                     ui = now;
                     widget.set(&view, &ui);
+                    crate::analysis::set_ui(&ui);
                 }
             }
             widget.tick();
         }
         widget.remove_window();
+        crate::analysis::close();
         // a settings change not yet on disk
         crate::panel::flush_settings();
     }
@@ -351,6 +361,7 @@ mod app {
             let _ = m.append(&MenuItem::new(row, false, None));
         }
         let _ = m.append(&PredefinedMenuItem::separator());
+        let _ = m.append(&MenuItem::with_id(ANALYSIS, "분석 창", true, None));
         let _ = m.append(&MenuItem::with_id(REFRESH, "지금 새로 읽기", true, None));
         let _ = m.append(&MenuItem::with_id(QUIT, "끝내기", true, None));
         m
