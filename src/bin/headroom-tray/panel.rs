@@ -14,6 +14,7 @@ use headroom::panel_layout::{self, Align, Font as Role, Hit, Ink, Input, Item, L
 use headroom::tray_view::{PanelGroup, View};
 use headroom::ui_config::{self, BarStyle, ThemeChoice, UiConfig};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, GdiFlush, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
@@ -24,8 +25,7 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows_sys::Win32::UI::Shell::{
-    QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SHQueryUserNotificationState,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW,
@@ -482,10 +482,13 @@ fn act(hwnd: HWND, hit: Hit) {
     let job = with(|s| {
         let mut save = false;
         let mut replace = false;
+        let mut activate = false;
         match hit {
             Hit::Pin | Hit::Pinned => {
                 s.ui.pinned = !s.ui.pinned;
                 save = true;
+                // unpinned it closes when focus leaves, so it has to have the focus now
+                activate = !s.ui.pinned;
             }
             Hit::Refresh => {
                 if !s.reading {
@@ -517,15 +520,23 @@ fn act(hwnd: HWND, hit: Hit) {
             Hit::Close => {}
         }
         s.relayout();
-        (save.then(|| s.ui.clone()), replace)
+        (save.then(|| s.ui.clone()), replace, activate)
     });
-    let Some((save, replace)) = job else {
+    let Some((save, replace, activate)) = job else {
         return;
     };
     if let Some(ui) = save {
         save_ui(ui);
     }
     redraw(hwnd, replace);
+    if activate {
+        // SAFETY: our own window; the click that got here lets this process take the foreground.
+        let fg = unsafe {
+            SetForegroundWindow(hwnd);
+            GetForegroundWindow()
+        };
+        with(|s| s.foreground_at_open = fg);
+    }
 }
 
 fn lparam_xy(lp: LPARAM) -> (i32, i32) {
@@ -540,7 +551,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATE => {
             if (wp & 0xFFFF) as u32 == WA_INACTIVE {
                 // a pinned panel stays; an unpinned one closes like a flyout
-                if with(|s| !s.ui.pinned).unwrap_or(true) {
+                if with(|s| {
+                    s.active = false;
+                    !s.ui.pinned
+                })
+                .unwrap_or(true)
+                {
                     hide(hwnd, true);
                 }
             } else {
@@ -560,21 +576,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // the scale changed under an open panel: close it; the next open measures the monitor again
         // dragged onto a monitor with another scale: draw it again at that scale where it is now
         WM_DPICHANGED => {
-            let mut wr: RECT = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            // SAFETY: a query on our own window.
-            unsafe { GetWindowRect(hwnd, &mut wr) };
-            let screen = screen_at(rect_of(wr));
+            // SAFETY: for this message lParam points to the window rectangle Windows suggests for the new scale.
+            let r = unsafe { *(lp as *const RECT) };
+            let dpi = ((wp & 0xFFFF) as u32).clamp(48, 480);
+            let screen = screen_at(rect_of(r)).map(|sc| Screen {
+                scale: f64::from(dpi) / 96.0,
+                ..sc
+            });
             with(|s| {
                 if let Some(sc) = screen {
                     s.screen = sc;
                 }
                 s.relayout();
-                s.pos = (wr.left, wr.top);
+                s.pos = (r.left, r.top);
             });
             redraw(hwnd, false);
             0
@@ -610,16 +624,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { GetWindowRect(hwnd, &mut wr) };
             // the panel may now be on another monitor: later layouts must use that one's work area
             let screen = screen_at(rect_of(wr));
-            let ui = with(|s| {
+            let job = with(|s| {
+                let mut rescaled = false;
                 if let Some(sc) = screen {
+                    rescaled = (sc.scale - s.screen.scale).abs() > 1e-6;
                     s.screen = sc;
+                }
+                if rescaled {
+                    s.relayout();
                 }
                 s.pos = (wr.left, wr.top);
                 s.ui.panel_pos = Some(s.pos);
-                s.ui.clone()
+                (s.ui.clone(), rescaled)
             });
-            if let Some(ui) = ui {
+            if let Some((ui, rescaled)) = job {
                 save_ui(ui);
+                if rescaled {
+                    redraw(hwnd, false);
+                }
             }
             0
         }
@@ -747,7 +769,7 @@ pub(crate) fn fullscreen_app(own: HWND) -> bool {
     let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
     // SAFETY: one out-value.
     if unsafe { SHQueryUserNotificationState(&mut state) } == 0
-        && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+        && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
     {
         return true;
     }
@@ -758,8 +780,19 @@ pub(crate) fn fullscreen_app(own: HWND) -> bool {
         return true;
     }
     let b = BLOCKER.get();
+    // a full-screen window left behind keeps overlays away only while focus is on another monitor (it is still
+    // in sight there); focus on its own monitor means something now covers it
     // SAFETY: plain queries; a stale handle just fails them.
-    if !b.is_null() && unsafe { IsWindow(b) != 0 && IsWindowVisible(b) != 0 && IsIconic(b) == 0 } && covers_monitor(b) {
+    let still = !b.is_null()
+        && !fg.is_null()
+        && unsafe {
+            IsWindow(b) != 0
+                && IsWindowVisible(b) != 0
+                && IsIconic(b) == 0
+                && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST)
+        }
+        && covers_monitor(b);
+    if still {
         return true;
     }
     BLOCKER.set(null_mut());
@@ -781,6 +814,11 @@ fn covers_monitor(w: HWND) -> bool {
             return false;
         }
         if GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        // hidden by Windows itself (lock screen, another virtual desktop): not on screen
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(w, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4) == 0 && cloaked != 0 {
             return false;
         }
         let mut wr: RECT = std::mem::zeroed();
