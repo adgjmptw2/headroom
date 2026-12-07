@@ -14,7 +14,7 @@ use headroom::predict::{self, Confidence, Outlook};
 use headroom::report::{self, AccountView};
 use headroom::setup::{self, Action};
 use headroom::store::Store;
-use headroom::{paths, proc, time};
+use headroom::{line, paths, proc, time};
 
 #[derive(Parser)]
 #[command(
@@ -124,6 +124,9 @@ fn store() -> Store {
     Store::new(paths::data_dir())
 }
 
+/// How often the status line starts a background `scan` so the other tools' numbers stay fresh.
+const BG_SCAN_EVERY_MS: i64 = 2 * 60_000;
+
 /// Must be quick and must never fail loudly: Claude Code shows whatever this prints.
 fn statusline() {
     let mut input = Vec::new();
@@ -131,11 +134,19 @@ fn statusline() {
     let now = time::now_ms();
     let id = paths::folder_id(&config::default_claude_dir());
     let samples = collectors::claude::parse_statusline(&input, &id, now);
+    let store = store();
     let mut previous = None;
-    if let Ok(mut l) = store().lock() {
+    let mut latest = None;
+    let mut start_scan = false;
+    if let Ok(mut l) = store.lock() {
         if !samples.is_empty() {
             let _ = l.record(&samples);
         }
+        if l.state.bg_scan_started.is_none_or(|t| now - t >= BG_SCAN_EVERY_MS) {
+            l.state.bg_scan_started = Some(now);
+            start_scan = l.save_state().is_ok();
+        }
+        latest = Some(l.latest.clone());
         previous = l
             .state
             .claude_previous_statusline
@@ -154,11 +165,27 @@ fn statusline() {
             lines.push(text);
         }
     }
-    let ours = collectors::claude::status_text(&samples, now);
-    if !ours.is_empty() {
-        lines.push(ours);
+    if let Some(latest) = latest {
+        let history = line::history_since(&latest, now)
+            .and_then(|since| store.read_samples(since).ok())
+            .map(|s| predict::by_key(&s))
+            .unwrap_or_default();
+        let ours = line::compact(Config::load().ok().as_ref(), &latest, &history, now);
+        if !ours.is_empty() {
+            lines.push(ours);
+        }
     }
     println!("{}", lines.join("\n"));
+    if start_scan {
+        spawn_background_scan();
+    }
+}
+
+/// `headroom scan` in the background (Codex now, agy when due), hidden and not waited for.
+fn spawn_background_scan() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = proc::spawn_detached(std::process::Command::new(exe).arg("scan"));
+    }
 }
 
 fn status(as_json: bool, offline: bool, refresh: bool) -> Result<(), String> {

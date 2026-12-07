@@ -6,6 +6,7 @@
 pub mod accuracy;
 pub mod collectors;
 pub mod config;
+pub mod line;
 pub mod model;
 pub mod paths;
 pub mod predict;

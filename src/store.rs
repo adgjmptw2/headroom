@@ -19,7 +19,7 @@ pub const KEEP_DAYS: i64 = 30;
 /// The same value again within this gap is not written (the status line fires many times a minute).
 pub const REPEAT_GAP_MS: i64 = 60_000;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Latest {
     #[serde(default)]
     pub samples: BTreeMap<String, Sample>,
@@ -47,6 +47,9 @@ pub struct State {
     pub claude_installed_statusline: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub pruned_day: Option<String>,
+    /// When the status line last started a background `scan` (it refreshes Codex and agy for the line).
+    #[serde(default)]
+    pub bg_scan_started: Option<i64>,
 }
 
 pub struct Store {

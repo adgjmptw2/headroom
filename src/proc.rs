@@ -21,6 +21,44 @@ pub fn hide(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Starts `cmd` hidden and does not wait for it.
+///
+/// Our own stdin/stdout/stderr are made non-inheritable first: a child keeps every handle it inherits open, so a
+/// caller reading our output (Claude Code reading the status line) would otherwise wait until the child finished.
+/// It also asks to leave the caller's job, so it is not ended together with us; if that is refused it stays inside.
+pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain Win32 calls on this process's own standard handles.
+            unsafe {
+                let h = GetStdHandle(which);
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.creation_flags(0x0800_0000 | 0x0100_0000); // CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn().map(drop)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.spawn().map(drop)
+    }
+}
+
 /// Runs `cmd` hidden, feeds `stdin`, and stops it and everything it started after `timeout`.
 pub fn run_hidden(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, String> {
     hide(cmd)

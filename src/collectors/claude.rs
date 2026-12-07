@@ -5,7 +5,6 @@
 use serde_json::Value;
 
 use crate::model::{FIVE_HOUR, Sample, Vendor, WEEKLY, percent};
-use crate::time;
 
 pub fn parse_statusline(input: &[u8], account: &str, now_ms: i64) -> Vec<Sample> {
     let Ok(v) = serde_json::from_slice::<Value>(input) else {
@@ -38,21 +37,6 @@ pub fn parse_statusline(input: &[u8], account: &str, now_ms: i64) -> Vec<Sample>
     out
 }
 
-/// `5h 32% (17:05) · 7d 61% (12/13 08:22)` — empty when Claude Code sent no limits.
-pub fn status_text(samples: &[Sample], now_ms: i64) -> String {
-    samples
-        .iter()
-        .map(|s| {
-            let label = if s.window == FIVE_HOUR { "5h" } else { "7d" };
-            match s.resets_at {
-                Some(r) => format!("{label} {:.0}% ({})", s.used_percent, time::local_short(r, now_ms)),
-                None => format!("{label} {:.0}%", s.used_percent),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,7 +57,6 @@ mod tests {
                 ("weekly", 61.0, Some(1_796_900_000))
             ]
         );
-        assert!(status_text(&s, 1_796_490_000_000).starts_with("5h 32% ("));
     }
 
     #[test]
@@ -81,6 +64,5 @@ mod tests {
         assert!(parse_statusline(br#"{"model":{"id":"x"}}"#, "a", 0).is_empty());
         assert!(parse_statusline(br#"{"rate_limits":{"seven_day":{"used_percentage":5}}}"#, "a", 0).len() == 1);
         assert!(parse_statusline(b"not json", "a", 0).is_empty());
-        assert_eq!(status_text(&[], 0), "");
     }
 }
