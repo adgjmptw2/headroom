@@ -309,15 +309,6 @@ fn find<'a>(g: &'a PanelGroup, label: &str) -> Option<&'a PanelRow> {
     g.rows.iter().find(|r| r.label == label)
 }
 
-/// About the width of `s` in the small face (Segoe UI 11, Hangul from Malgun Gothic), a little generous so it is never
-/// cut: Latin narrow, Hangul wide.
-fn small_w(s: &str) -> i32 {
-    match s.chars().map(|c| if c.is_ascii() { 6 } else { 12 }).sum::<i32>() {
-        0 => 0,
-        w => w + 4,
-    }
-}
-
 /// Width of `s` in a 12-pixel fixed-width face (Consolas): Latin narrow, Hangul wide.
 fn mono_w(s: &str) -> i32 {
     s.chars().map(|c| if c.is_ascii() { 7 } else { 12 }).sum()
@@ -592,7 +583,7 @@ fn slate(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i
 /// first two: 5 hours and the week) with the percent inside and the window's name and time left under it. Any further
 /// window (OpenCode's month) is a line of text below.
 fn rings(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
-    const BASE_H: i32 = 140;
+    const BASE_H: i32 = 154;
     if groups.is_empty() {
         return nothing_yet(l, 12, y);
     }
@@ -626,27 +617,26 @@ fn ring_tile(l: &mut Layout, g: &PanelGroup, t: Rect) {
         vendor: g.vendor,
         mono: false,
     });
-    let aw = small_w(&g.age).min(t.w / 2);
+    // the name gets the whole width (two accounts differ at its end); the age goes on the line under it
     l.items.push(text(
-        Rect::new(t.x + 34, t.y + 11, t.w - 34 - 12 - aw - 4, 20),
+        Rect::new(t.x + 34, t.y + 11, t.w - 34 - 12, 20),
         &g.title,
         Ink::Primary,
         Font::Heading,
         Align::Left,
     ));
-    if aw > 0 {
-        l.items.push(text(
-            Rect::new(t.right() - 12 - aw, t.y + 11, aw, 20),
-            &g.age,
-            Ink::Tertiary,
-            Font::Small,
-            Align::Right,
-        ));
-    }
-    let top = t.y + 40;
+    l.items.push(text(
+        Rect::new(t.x + 34, t.y + 30, t.w - 34 - 12, 14),
+        &g.age,
+        Ink::Tertiary,
+        Font::Small,
+        Align::Left,
+    ));
+    let top = t.y + 54;
     if g.rows.is_empty() {
+        // a setup hint can take several lines: the rest of the tile is its
         l.items.push(Item::Wrapped {
-            r: Rect::new(t.x + 12, top, t.w - 24, 34),
+            r: Rect::new(t.x + 12, top, t.w - 24, t.bottom() - 12 - top),
             text: g.note.clone().unwrap_or_else(|| "값 없음".into()),
         });
         return;
@@ -1053,7 +1043,7 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
                 });
                 x += 19;
                 let d = (h - 6).clamp(20, 32);
-                let font = if d >= 26 { Font::Number } else { Font::Tiny };
+                let stroke = if d <= 22 { 2 } else { 3 };
                 for (k, row) in [five, week].into_iter().enumerate() {
                     if k > 0 {
                         x += 4;
@@ -1061,11 +1051,12 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
                     let r = Rect::new(x, (h - d) / 2, d, d);
                     l.items.push(Item::Ring {
                         r,
-                        stroke: if d <= 22 { 2 } else { 3 },
+                        stroke,
                         used: row.and_then(|r| r.used),
                         level: row.map_or(Level::Unknown, |r| r.level),
                     });
                     let n = row.and_then(|r| r.used).map(|u| format!("{u:.0}")).unwrap_or_default();
+                    let (font, n) = ring_number(n, d - 1 - 2 * stroke);
                     l.items.push(text(r, &n, Ink::Primary, font, Align::Center));
                     x += d;
                 }
@@ -1159,6 +1150,19 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
     l.w = if cells.is_empty() { 0 } else { x - gap + 10 };
     l.hits.push((Rect::new(0, 0, l.w, h), Hit::Pin));
     l
+}
+
+/// The strip's number for a ring whose hole is `hole` pixels wide: in the number face if it fits (digits about 7 px),
+/// else the tiny one (about 6 px), else none — a full red ring says it alone.
+fn ring_number(n: String, hole: i32) -> (Font, String) {
+    let digits = n.chars().count() as i32;
+    if digits * 7 <= hole {
+        (Font::Number, n)
+    } else if digits * 6 <= hole {
+        (Font::Tiny, n)
+    } else {
+        (Font::Tiny, String::new())
+    }
 }
 
 fn text(r: Rect, text: &str, ink: Ink, font: Font, align: Align) -> Item {
@@ -1546,11 +1550,50 @@ mod tests {
             assert!(texts.contains(&want), "{want} in {texts:?}");
         }
         assert!(!texts.iter().any(|t| t.contains("바깥")), "no legend needed");
+        // the hint of a tool with nothing read gets the room left in its tile, not two lines
         assert!(
             l.items
                 .iter()
-                .any(|i| matches!(i, Item::Wrapped { text, .. } if text == "아직 조회 안 함"))
+                .any(|i| matches!(i, Item::Wrapped { r, text } if text == "아직 조회 안 함" && r.h >= 80))
         );
+        // a name is not shortened to make room for the age
+        for i in &l.items {
+            if let Item::Text {
+                r,
+                font: Font::Heading,
+                text,
+                ..
+            } = i
+                && !text.ends_with('%')
+            {
+                assert!(r.w >= 110, "{text}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_numbers_fit_their_ring() {
+        let mut g = group("Claude", 2);
+        g.rows[0].used = Some(100.0);
+        g.rows[0].level = Level::Danger;
+        for h in [24, 26, 30, 32, 36, 40] {
+            let l = widget_layout(std::slice::from_ref(&g), h, false, BarStyle::Solid, PanelStyle::Rings);
+            for i in &l.items {
+                let Item::Ring { r, stroke, .. } = i else { continue };
+                let hole = r.w - 1 - 2 * stroke;
+                for t in &l.items {
+                    if let Item::Text { r: tr, text, font, .. } = t
+                        && tr == r
+                    {
+                        let per = if *font == Font::Number { 7 } else { 6 };
+                        assert!(text.chars().count() as i32 * per <= hole, "{h}: {text} in {hole}");
+                    }
+                }
+            }
+        }
+        assert_eq!(ring_number("100".into(), 15), (Font::Tiny, String::new()));
+        assert_eq!(ring_number("100".into(), 19), (Font::Tiny, "100".into()));
+        assert_eq!(ring_number("68".into(), 15), (Font::Number, "68".into()));
     }
 
     #[test]
