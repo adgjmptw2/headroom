@@ -607,6 +607,8 @@ const EXTRA_H: i32 = 18;
 
 fn ring_tile(l: &mut Layout, g: &PanelGroup, t: Rect) {
     const RING: i32 = 54;
+    // the 5-hour ring is smaller than the weekly one, so the two read apart at a glance
+    const SMALL: i32 = 44;
     const COL: i32 = 70;
     l.items.push(Item::Panel {
         r: t,
@@ -645,15 +647,23 @@ fn ring_tile(l: &mut Layout, g: &PanelGroup, t: Rect) {
     let x0 = t.x + (t.w - ringed.len() as i32 * COL) / 2;
     for (k, row) in ringed.iter().enumerate() {
         let cx = x0 + k as i32 * COL;
-        let ring = Rect::new(cx + (COL - RING) / 2, top, RING, RING);
+        let (size, stroke) = if row.label == "5시간" { (SMALL, 6) } else { (RING, 8) };
+        // centred on the big rings' line, so the labels under them stay level
+        let ring = Rect::new(cx + (COL - size) / 2, top + (RING - size) / 2, size, size);
         l.items.push(Item::Ring {
             r: ring,
-            stroke: 8,
+            stroke,
             used: row.used,
             level: row.level,
         });
-        l.items
-            .push(text(ring, &pct(row), Ink::Primary, Font::Heading, Align::Center));
+        let p = pct(row);
+        // "100%" in the heading face is wider than the small ring's hole
+        let font = if size < RING && p.chars().count() > 3 {
+            Font::Body
+        } else {
+            Font::Heading
+        };
+        l.items.push(text(ring, &p, Ink::Primary, font, Align::Center));
         l.items.push(text(
             Rect::new(cx, top + RING + 4, COL, 16),
             row.label,
@@ -1042,12 +1052,14 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
                     mono: false,
                 });
                 x += 19;
-                let d = (h - 6).clamp(20, 32);
-                let stroke = if d <= 22 { 2 } else { 3 };
+                let big = (h - 6).clamp(20, 32);
                 for (k, row) in [five, week].into_iter().enumerate() {
                     if k > 0 {
                         x += 4;
                     }
+                    // the 5-hour ring a little smaller than the weekly one, as in the panel
+                    let d = if k == 0 { (big - 4).max(18) } else { big };
+                    let stroke = if d <= 22 { 2 } else { 3 };
                     let r = Rect::new(x, (h - d) / 2, d, d);
                     l.items.push(Item::Ring {
                         r,
@@ -1496,17 +1508,26 @@ mod tests {
         // Claude (5 hours, week), OpenCode (5 hours, week, month), one with a single window, one with none
         let mut none = group("Empty", 0);
         none.note = Some("아직 조회 안 함".into());
-        let gs = [group("Claude", 2), group("OpenCode Go", 3), group("One", 1), none];
+        let mut claude = group("Claude", 2);
+        claude.rows[0].used = Some(100.0);
+        let gs = [claude, group("OpenCode Go", 3), group("One", 1), none];
         let l = layout(&input(&gs, Tab::Usage, &ui));
         inside(&l, WIDTH);
-        let rings: Vec<Rect> = l
+        let strokes: Vec<(Rect, i32)> = l
             .items
             .iter()
             .filter_map(|i| match i {
-                Item::Ring { r, .. } => Some(*r),
+                Item::Ring { r, stroke, .. } => Some((*r, *stroke)),
                 _ => None,
             })
             .collect();
+        let rings: Vec<Rect> = strokes.iter().map(|(r, _)| *r).collect();
+        // the 5-hour ring is the smaller one, on the same line as the weekly one
+        let (five, week) = (rings[0], rings[1]);
+        assert!(
+            five.w < week.w && five.y + five.h / 2 == week.y + week.h / 2,
+            "{five:?} {week:?}"
+        );
         assert_eq!(rings.len(), 2 + 2 + 1, "two rings at most per tool");
         let tiles: Vec<Rect> = l
             .items
@@ -1530,13 +1551,18 @@ mod tests {
             for b in &rings[i + 1..] {
                 assert!(a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y, "{a:?} {b:?}");
             }
-            // the percent sits inside its ring, and "100%" (about 32-34 px in the heading face) fits its hole
-            assert!(
-                l.items
-                    .iter()
-                    .any(|i| matches!(i, Item::Text { r, font: Font::Heading, .. } if r == a))
-            );
-            assert!(a.w - 2 * 8 > 36, "{a:?}");
+            // the percent sits inside its ring and fits its hole (heading digits about 8.5 px, body 7.5 px)
+            let hole = a.w - 1 - 2 * strokes[i].1;
+            let (text, font) = l
+                .items
+                .iter()
+                .find_map(|t| match t {
+                    Item::Text { r, text, font, .. } if r == a => Some((text, *font)),
+                    _ => None,
+                })
+                .expect("a percent in every ring");
+            let per = if font == Font::Heading { 8.5 } else { 7.5 };
+            assert!(text.chars().count() as f64 * per <= f64::from(hole), "{text} in {hole}");
         }
         let texts: Vec<&str> = l
             .items
@@ -1546,7 +1572,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for want in ["78%", "49%", "5시간", "주간", "55m", "5d 8h", "월간 3% · 28d 23h"] {
+        for want in [
+            "100%",
+            "78%",
+            "49%",
+            "5시간",
+            "주간",
+            "55m",
+            "5d 8h",
+            "월간 3% · 28d 23h",
+        ] {
             assert!(texts.contains(&want), "{want} in {texts:?}");
         }
         assert!(!texts.iter().any(|t| t.contains("바깥")), "no legend needed");
@@ -1565,6 +1600,7 @@ mod tests {
                 ..
             } = i
                 && !text.ends_with('%')
+                && !text.is_empty()
             {
                 assert!(r.w >= 110, "{text}: {r:?}");
             }
