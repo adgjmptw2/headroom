@@ -6,7 +6,7 @@
 
 use crate::line;
 use crate::model::{FIVE_HOUR, Vendor, WEEKLY};
-use crate::predict::FULL;
+use crate::predict::{self, FULL};
 use crate::report::{AccountView, WindowView};
 use crate::time;
 
@@ -15,9 +15,9 @@ pub enum Level {
     /// Nothing live to show.
     Unknown,
     Ok,
-    /// 70 % or more.
+    /// 60 % or more.
     Warn,
-    /// 90 % or more.
+    /// 85 % or more.
     Danger,
 }
 
@@ -37,12 +37,17 @@ pub struct PanelRow {
     pub level: Level,
     /// `17:48 초기화`, `초기화됨`, or empty when the tool gave no reset time.
     pub note: String,
+    /// Time left until the reset: `20m`, `2h 41m`, `4d 13h`; `–` when unknown or passed.
+    pub countdown: String,
 }
 
 /// One tool in the panel (one account, one model group).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelGroup {
+    pub vendor: Vendor,
     pub title: String,
+    /// The newest reading is recent enough to trust as "now".
+    pub live: bool,
     /// Age of the newest reading (`방금`, `1시간 전`); empty with no reading.
     pub age: String,
     pub rows: Vec<PanelRow>,
@@ -147,9 +152,9 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
 }
 
 fn level_of(used: f64) -> Level {
-    if used >= 90.0 {
+    if used >= 85.0 {
         Level::Danger
-    } else if used >= 70.0 {
+    } else if used >= 60.0 {
         Level::Warn
     } else {
         Level::Ok
@@ -171,7 +176,9 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
             Some(i) => i,
             None => {
                 let g = PanelGroup {
+                    vendor: v.vendor,
                     title: line::tool_label(v.vendor, raw),
+                    live: false,
                     age: String::new(),
                     rows: Vec::new(),
                     note: None,
@@ -185,7 +192,9 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
     }
     if out.is_empty() {
         return vec![PanelGroup {
+            vendor: v.vendor,
             title: format!("{}{suffix}", line::tool_label(v.vendor, "")),
+            live: false,
             age: String::new(),
             rows: Vec::new(),
             note: Some(v.note.clone().unwrap_or_else(|| "값 없음".to_owned())),
@@ -205,6 +214,7 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
             }
             g.title.push_str(&suffix);
             g.age = time::ago(age);
+            g.live = age * 1000 <= predict::STALE_AFTER_MS;
             g
         })
         .collect()
@@ -218,6 +228,7 @@ fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
             used: None,
             level: Level::Unknown,
             note: "초기화됨".to_owned(),
+            countdown: "–".to_owned(),
         };
     }
     PanelRow {
@@ -228,6 +239,7 @@ fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
             .resets_at_s
             .map(|r| format!("{} 초기화", time::local_short(r, now_ms)))
             .unwrap_or_default(),
+        countdown: w.resets_at_s.map_or_else(|| "–".to_owned(), |r| countdown(r, now_ms)),
     }
 }
 
@@ -241,13 +253,27 @@ fn worse(a: Level, b: Level) -> Level {
     if rank(b) > rank(a) { b } else { a }
 }
 
-/// The level's colour (icon tile, panel bars): the macOS system green, orange, red and grey.
+/// The level's colour (icon tile, dark-theme bars).
 pub fn colour(level: Level) -> [u8; 3] {
     match level {
-        Level::Unknown => [142, 142, 147],
-        Level::Ok => [52, 199, 89],
-        Level::Warn => [255, 159, 10],
-        Level::Danger => [255, 69, 58],
+        Level::Unknown => [107, 114, 128],
+        Level::Ok => [34, 197, 94],
+        Level::Warn => [245, 158, 11],
+        Level::Danger => [244, 63, 94],
+    }
+}
+
+/// Time left until `resets_at_s`: `20m`, `2h 41m`, `4d 13h`; `–` once it passed.
+pub fn countdown(resets_at_s: i64, now_ms: i64) -> String {
+    let left_ms = resets_at_s * 1000 - now_ms;
+    if left_ms <= 0 {
+        return "–".to_owned();
+    }
+    let m = (left_ms + 59_999) / 60_000; // round up: "0m" never shows while time is left
+    match m {
+        m if m < 60 => format!("{m}m"),
+        m if m < 24 * 60 => format!("{}h {}m", m / 60, m % 60),
+        m => format!("{}d {}h", m / 1440, (m % 1440) / 60),
     }
 }
 
@@ -421,6 +447,19 @@ mod tests {
     }
 
     #[test]
+    fn countdowns_read_like_a_clock() {
+        let now = 1_796_620_000_000;
+        assert_eq!(countdown(now / 1000 + 20 * 60, now), "20m");
+        assert_eq!(countdown(now / 1000 + 30, now), "1m");
+        assert_eq!(countdown(now / 1000 + 2 * 3600 + 41 * 60, now), "2h 41m");
+        assert_eq!(countdown(now / 1000 + 4 * 86_400 + 13 * 3600, now), "4d 13h");
+        assert_eq!(countdown(now / 1000 - 5, now), "–");
+        assert_eq!(level_of(59.0), Level::Ok);
+        assert_eq!(level_of(60.0), Level::Warn);
+        assert_eq!(level_of(85.0), Level::Danger);
+    }
+
+    #[test]
     fn tooltip_is_cut_at_windows_limit() {
         let parts: Vec<String> = (0..20).map(|i| format!("Claude:account{i} 10/20%")).collect();
         let v = build(&[], &parts, 0);
@@ -438,12 +477,12 @@ mod tests {
         let px = icon_rgba(Level::Warn, n, &mask);
         assert_eq!(px.len(), n * n * 4);
         let at = |x: usize, y: usize| &px[(y * n + x) * 4..(y * n + x) * 4 + 4];
-        assert_eq!(at(4, 4), &[255, 159, 10, 255], "tile");
+        assert_eq!(at(4, 4), &[245, 158, 11, 255], "tile");
         assert_eq!(at(8, 8), &[20, 20, 20, 255], "number");
         assert!(at(0, 0)[3] < 64, "rounded corner");
         assert_eq!(
             icon_rgba(Level::Ok, n, &[])[(8 * n + 8) * 4..(8 * n + 8) * 4 + 3],
-            [52, 199, 89]
+            [34, 197, 94]
         );
     }
 }

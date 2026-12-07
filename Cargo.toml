@@ -31,3 +31,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 tray-icon = "0.28"
+
+[build-dependencies]
+embed-manifest = "1.5.1"

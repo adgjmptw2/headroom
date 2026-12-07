@@ -6,9 +6,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod draw;
+#[cfg(windows)]
 mod icon;
 #[cfg(windows)]
 mod panel;
+#[cfg(windows)]
+mod widget;
 
 #[cfg(not(windows))]
 fn main() {
@@ -45,6 +49,7 @@ mod app {
 
     use crate::icon;
     use crate::panel::Panel;
+    use crate::widget::Widget;
 
     /// Redraw from the store this often (cheap: no tool is asked).
     const SHOW_EVERY: Duration = Duration::from_secs(60);
@@ -128,6 +133,9 @@ mod app {
             return;
         };
         let panel = Panel::create(&view);
+        let widget = Widget::new();
+        let mut ui = panel.as_ref().and_then(Panel::ui).unwrap_or_default();
+        widget.set(&view, &ui);
         // A thread timer wakes the message loop once a second, so the checks below run even with no input.
         // SAFETY: a thread timer with no window and no callback; its WM_TIMER is ignored by DispatchMessage.
         unsafe { SetTimer(std::ptr::null_mut(), 0, 1000, None) };
@@ -207,13 +215,31 @@ mod app {
             {
                 show(&tray, &view, &next, icon_size);
                 view = next;
+                widget.set(&view, &ui);
             }
             if let Some(p) = &panel {
                 // also when the numbers did not change, so "읽는 중…" goes away after an unchanged read
                 p.update(&view, work.reading.load(Ordering::Acquire));
-                p.check_focus();
+                p.tick();
+                // a click on the taskbar widget opens or closes the panel beside it
+                if let Some(at) = widget.take_click() {
+                    if p.is_open() {
+                        p.close();
+                    } else {
+                        p.open(Some(at));
+                    }
+                }
+                if let Some(now) = p.ui()
+                    && now != ui
+                {
+                    ui = now;
+                    widget.set(&view, &ui);
+                }
             }
+            widget.tick();
         }
+        // give the task buttons their room back
+        widget.remove_window();
     }
 
     /// One tray per user session (a named mutex, kept for the life of the process).

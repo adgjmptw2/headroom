@@ -18,3 +18,4 @@ pub mod setup;
 pub mod store;
 pub mod time;
 pub mod tray_view;
+pub mod ui_config;
