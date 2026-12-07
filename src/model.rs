@@ -60,7 +60,17 @@ pub struct Sample {
     pub source: String,
 }
 
+/// Latest reset time accepted (year 3000); anything beyond is a broken reading and is dropped.
+const MAX_RESET_S: i64 = 32_503_680_000;
+
 impl Sample {
+    /// Times in a range the rest of the code can multiply and compare safely.
+    pub fn sane(&self) -> bool {
+        (0..=MAX_RESET_S * 1000).contains(&self.t)
+            && self.resets_at.is_none_or(|r| (0..=MAX_RESET_S).contains(&r))
+            && self.used_percent.is_finite()
+    }
+
     pub fn key(&self) -> String {
         format!(
             "{}|{}|{}|{}",

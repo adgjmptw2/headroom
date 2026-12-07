@@ -11,22 +11,11 @@ pub struct Output {
     pub stdout: Vec<u8>,
 }
 
-/// `CREATE_NO_WINDOW` — no console flashes on the user's screen.
+/// `CREATE_NO_WINDOW` — no console flashes on the user's screen. Also makes our own stdin/stdout/stderr
+/// non-inheritable: a child (or anything it starts in the background) keeps every handle it inherits open, so a
+/// caller reading our output (Claude Code reading the status line) would otherwise wait until that child finished.
+/// The child's own stdio is still passed to it explicitly.
 pub fn hide(cmd: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd
-}
-
-/// Starts `cmd` hidden and does not wait for it.
-///
-/// Our own stdin/stdout/stderr are made non-inheritable first: a child keeps every handle it inherits open, so a
-/// caller reading our output (Claude Code reading the status line) would otherwise wait until the child finished.
-/// It also asks to leave the caller's job, so it is not ended together with us; if that is refused it stays inside.
-pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -44,6 +33,18 @@ pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
                 }
             }
         }
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Starts `cmd` hidden (see [`hide`]) and does not wait for it. It asks to leave the caller's job, so it is not
+/// ended together with us; if that is refused it stays inside.
+pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
+    hide(cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         cmd.creation_flags(0x0800_0000 | 0x0100_0000); // CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
         if cmd.spawn().is_ok() {

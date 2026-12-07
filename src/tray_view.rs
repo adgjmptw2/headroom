@@ -32,7 +32,8 @@ const TOOLTIP_MAX: usize = 127;
 pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
     let mut tooltip = String::from("Headroom · 5시간/주간");
     for p in parts {
-        if tooltip.chars().count() + 1 + p.chars().count() > TOOLTIP_MAX {
+        // the limit is in UTF-16 units, which is what Windows stores
+        if tooltip.encode_utf16().count() + 1 + p.encode_utf16().count() > TOOLTIP_MAX {
             break;
         }
         tooltip.push('\n');
@@ -77,7 +78,8 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
                 Some(Outlook::Exhausted) => cell.push_str(" 다 씀"),
                 _ => {}
             }
-            if w.window == FIVE_HOUR {
+            // an old reading with no reset time says nothing about the window now
+            if w.window == FIVE_HOUR && !(w.resets_at_s.is_none() && w.stale) {
                 fill = fill.max(w.used_percent);
                 let here = if matches!(outlook, Some(Outlook::RunsOut { .. } | Outlook::Exhausted))
                     || w.used_percent >= 90.0
@@ -213,7 +215,9 @@ mod tests {
     fn tooltip_is_cut_at_windows_limit() {
         let parts: Vec<String> = (0..20).map(|i| format!("Claude:account{i} 10/20%")).collect();
         let v = build(&[], &parts, 0);
-        assert!(v.tooltip.chars().count() <= TOOLTIP_MAX);
+        assert!(v.tooltip.encode_utf16().count() <= TOOLTIP_MAX);
+        let wide = vec!["😀".repeat(60), "b".to_owned()];
+        assert!(build(&[], &wide, 0).tooltip.encode_utf16().count() <= TOOLTIP_MAX);
         assert_eq!(v.level, Level::Unknown);
     }
 

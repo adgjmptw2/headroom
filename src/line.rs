@@ -31,7 +31,11 @@ pub fn parts(
 ) -> Vec<String> {
     // (vendor, account, group) → (5h, weekly)
     let mut rows: BTreeMap<(Vendor, String, String), Pair> = BTreeMap::new();
-    for s in latest.samples.values() {
+    for s in latest
+        .samples
+        .values()
+        .filter(|s| matches!(s.window.as_str(), FIVE_HOUR | WEEKLY))
+    {
         let e = rows
             .entry((s.vendor, s.account.clone(), s.group.clone().unwrap_or_default()))
             .or_default();
@@ -54,10 +58,13 @@ pub fn parts(
             Vendor::Claude => "Claude".to_owned(),
             Vendor::Codex => "GPT".to_owned(),
             Vendor::Agy if group.contains("Gemini") || group.is_empty() => "Gemini".to_owned(),
-            Vendor::Agy => group.split_whitespace().next().unwrap_or("agy").to_owned(),
+            // e.g. "Claude and GPT models" through agy: never just "Claude", that is the Claude Code account
+            Vendor::Agy => format!("agy:{}", group.split_whitespace().next().unwrap_or("other")),
         };
         if accounts_of(*vendor) > 1 {
+            // names only from the user's own file: the made-up "default" depends on each process's environment
             let name = cfg
+                .filter(|c| c.from_file)
                 .and_then(|c| c.by_id(*vendor, account))
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| folder_name(account));
@@ -68,8 +75,10 @@ pub fn parts(
             _ => "-".to_owned(), // no reading, or the window has reset since (the value is lower now)
         };
         let mut part = format!("{label} {}/{}%", pct(five), pct(week));
-        if let Some(s) = five {
+        if let Some(s) = five.filter(|s| !s.resets_at.is_some_and(|r| r * 1000 <= now_ms)) {
+            // history read after the snapshot may hold newer readings; forecast from what is shown
             let mut h = history.get(&s.key()).cloned().unwrap_or_default();
+            h.retain(|x| x.t <= s.t);
             if h.iter().all(|x| x.t < s.t) {
                 h.push((*s).clone());
             }

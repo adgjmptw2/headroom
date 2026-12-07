@@ -81,9 +81,11 @@ impl Store {
             .write(true)
             .open(self.dir.join("lock"))?;
         lock.lock()?;
+        let mut latest: Latest = read_json(&self.dir.join("latest.json"))?;
+        latest.samples.retain(|_, s| s.sane());
         Ok(Locked {
             dir: &self.dir,
-            latest: read_json(&self.dir.join("latest.json"))?,
+            latest,
             state: read_json(&self.dir.join("state.json"))?,
             _lock: lock,
         })
@@ -115,7 +117,7 @@ impl Store {
                 bytes
                     .split(|&b| b == b'\n')
                     .filter_map(|l| serde_json::from_slice::<Sample>(l).ok())
-                    .filter(|s| s.t >= since_ms),
+                    .filter(|s| s.t >= since_ms && s.sane()),
             );
         }
         out.sort_by_key(|s| s.t);
@@ -128,7 +130,7 @@ impl Locked<'_> {
     pub fn record(&mut self, samples: &[Sample]) -> io::Result<usize> {
         let mut by_day: BTreeMap<String, String> = BTreeMap::new();
         let mut written = 0;
-        for s in samples {
+        for s in samples.iter().filter(|s| s.sane()) {
             let key = s.key();
             if let Some(prev) = self.latest.samples.get(&key) {
                 let same = prev.used_percent == s.used_percent && prev.resets_at == s.resets_at;
