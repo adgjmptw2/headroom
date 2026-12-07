@@ -4,6 +4,7 @@
 //! The tray shows only what was measured: use and reset times. Run-out forecasts stay in the status line and
 //! `headroom status`.
 
+use crate::identity::is_login;
 use crate::line;
 use crate::model::{FIVE_HOUR, MONTHLY, Vendor, WEEKLY};
 use crate::predict::{self, FULL};
@@ -58,6 +59,20 @@ pub struct PanelGroup {
     pub active: bool,
 }
 
+/// One account in the 계정 tab (hidden ones too).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountRow {
+    pub vendor: Vendor,
+    pub id: String,
+    /// The user's name for it, else its label or folder name.
+    pub name: String,
+    /// `지금 로그인됨 · 방금`, `3시간 전`, `값 없음`.
+    pub status: String,
+    /// It is a login (a Claude account, an agy Google account) and its place is on it now.
+    pub logged_in: bool,
+    pub hidden: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub tooltip: String,
@@ -66,6 +81,8 @@ pub struct View {
     /// Highest live 5-hour use, 0–100; 100 also when a live weekly window is used up (nothing can be used then).
     pub fill: f64,
     pub panel: Vec<PanelGroup>,
+    /// Every account, for the 계정 tab.
+    pub accounts: Vec<AccountRow>,
     /// When the view was made, `15:54`.
     pub made_at: String,
 }
@@ -156,7 +173,30 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
         level,
         fill,
         panel,
+        accounts: views.iter().map(account_row).collect(),
         made_at: time::local_short(now_ms / 1000, now_ms),
+    }
+}
+
+fn account_row(v: &AccountView) -> AccountRow {
+    let logged_in = is_login(&v.id) && v.active;
+    let mut status = match v.windows.iter().map(|w| w.age_s).min() {
+        Some(age) => time::ago(age),
+        None => "값 없음".to_owned(),
+    };
+    if logged_in {
+        status = format!("지금 로그인됨 · {status}");
+    }
+    if v.failed.is_some() {
+        status.push_str(" · 조회 실패");
+    }
+    AccountRow {
+        vendor: v.vendor,
+        id: v.id.clone(),
+        name: v.name.clone(),
+        status,
+        logged_in,
+        hidden: v.hidden,
     }
 }
 

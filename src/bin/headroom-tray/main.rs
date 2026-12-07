@@ -6,6 +6,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod dialog;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod icon;
@@ -193,6 +195,11 @@ mod app {
                     Press::Down(MouseButton::Right) => p.close(),
                     _ => {}
                 }
+            }
+            // a name or hidden flag changed: the same readings, shown again
+            if panel.as_ref().is_some_and(Panel::take_reshow) {
+                start_show(&work);
+                shown = Instant::now();
             }
             if panel.as_ref().is_some_and(Panel::take_refresh) {
                 start_read(&work, AgyMode::Force);

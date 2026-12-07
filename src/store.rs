@@ -125,6 +125,9 @@ pub struct State {
     /// `.claude.json` per Claude folder id, so the status line reads it again only when it changed.
     #[serde(default)]
     pub claude_json: BTreeMap<String, FileStamp>,
+    /// Fields a newer version wrote: kept and written back, so running an older version next to it loses nothing.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 impl State {
@@ -381,6 +384,12 @@ mod tests {
         let l: Latest = serde_json::from_str(text).unwrap();
         assert_eq!(l.samples.keys().collect::<Vec<_>>(), ["claude|a||five_hour"]);
         // written back, the unknown one is still there for the version that knows it
+        let st: State = serde_json::from_str(r#"{"agy_error":"x","from_a_newer_version":{"a":1}}"#).unwrap();
+        let back = serde_json::to_string(&st).unwrap();
+        assert!(
+            back.contains("from_a_newer_version") && back.contains("\"agy_error\":\"x\""),
+            "{back}"
+        );
         let again = serde_json::to_string(&l).unwrap();
         assert!(
             again.contains("future|b||five_hour") && again.contains("claude|a||five_hour"),

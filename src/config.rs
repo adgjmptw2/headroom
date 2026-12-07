@@ -155,6 +155,46 @@ pub fn find_agy() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Saves the user's name and hidden flag for one account as an `[[account]]` in the file at `path`, keeping its other
+/// settings (comments are not kept). A blank name that is not hidden removes the entry. Written to a temporary file
+/// and moved into place, and only if the result still loads.
+pub fn save_account(path: &Path, entry: AccountEntry) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut table: toml::Table = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut list: Vec<AccountEntry> = match table.remove("account") {
+        Some(v) => v.try_into().map_err(|e| format!("{}: {e}", path.display()))?,
+        None => Vec::new(),
+    };
+    list.retain(|e| !(e.vendor == entry.vendor && e.id == entry.id));
+    let name = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned);
+    if entry.hidden || name.is_some() {
+        list.push(AccountEntry { name, ..entry });
+    }
+    if !list.is_empty() {
+        table.insert(
+            "account".to_owned(),
+            toml::Value::try_from(&list).map_err(|e| e.to_string())?,
+        );
+    }
+    let out = toml::to_string(&table).map_err(|e| e.to_string())?;
+    Config::from_text(path.to_path_buf(), Some(&out))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, out).map_err(|e| e.to_string())?;
+    crate::store::replace_file(&tmp, path).map_err(|e| e.to_string())
+}
+
 impl Config {
     pub fn load() -> Result<Config, String> {
         let path = config_path();
@@ -325,6 +365,46 @@ mod tests {
         );
         assert!(cfg("[[claude]]\nname = \"a\"\ndir = \"C:/x\"\ntoken = \"no\"\n").is_err());
         assert!(cfg("[opencode]\nkey = \"no\"\n").is_err(), "keys never go in this file");
+    }
+
+    #[test]
+    fn account_names_are_saved_without_touching_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.toml");
+        let entry = |id: &str, name: Option<&str>, hidden: bool| AccountEntry {
+            vendor: Vendor::Claude,
+            id: id.into(),
+            name: name.map(str::to_owned),
+            hidden,
+        };
+        // no file yet
+        save_account(&path, entry("id:a", Some(" 회사 "), false)).unwrap();
+        save_account(&path, entry("id:b", None, true)).unwrap();
+        let c = Config::from_text(path.clone(), Some(&std::fs::read_to_string(&path).unwrap())).unwrap();
+        assert_eq!(
+            c.overrides,
+            [entry("id:a", Some("회사"), false), entry("id:b", None, true)]
+        );
+        // the user's own settings stay
+        std::fs::write(
+            &path,
+            format!("[agy]\nenabled = false\n\n{}", std::fs::read_to_string(&path).unwrap()),
+        )
+        .unwrap();
+        save_account(&path, entry("id:a", Some("개인"), false)).unwrap();
+        save_account(&path, entry("id:b", Some(""), false)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let c = Config::from_text(path.clone(), Some(&text)).unwrap();
+        assert_eq!(
+            c.overrides,
+            [entry("id:a", Some("개인"), false)],
+            "blank and shown: gone"
+        );
+        assert_eq!(c.of(Vendor::Agy).count(), 0, "{text}");
+        // a file that does not load is not overwritten
+        std::fs::write(&path, "[[claude]]\nbroken").unwrap();
+        assert!(save_account(&path, entry("id:a", Some("x"), false)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[[claude]]\nbroken");
     }
 
     #[test]

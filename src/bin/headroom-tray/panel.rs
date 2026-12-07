@@ -9,9 +9,10 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use headroom::config::{self, AccountEntry};
 use headroom::game_guard;
 use headroom::panel_layout::{self, Align, Font as Role, Hit, Ink, Input, Item, Layout, Rect, Surface, Tab};
-use headroom::tray_view::{PanelGroup, View};
+use headroom::tray_view::{AccountRow, PanelGroup, View};
 use headroom::ui_config::{self, PanelStyle, ThemeChoice, UiConfig};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -36,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCHITTEST, WM_SETCURSOR, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::dialog;
 use crate::draw::{self, Box2, Canvas, Font, Theme};
 
 /// Sent after TrackMouseEvent(TME_LEAVE) when the mouse leaves (declared in the Controls headers).
@@ -58,6 +60,9 @@ struct Screen {
 
 struct State {
     groups: Vec<PanelGroup>,
+    accounts: Vec<AccountRow>,
+    /// An account was renamed or hidden: the view is made again from the saved file (nothing is read anew).
+    reshow: bool,
     made_at: String,
     reading: bool,
     tab: Tab,
@@ -107,6 +112,7 @@ impl State {
     fn relayout(&mut self) {
         self.layout = panel_layout::layout(&Input {
             groups: &self.groups,
+            accounts: &self.accounts,
             made_at: &self.made_at,
             reading: self.reading,
             tab: self.tab,
@@ -209,6 +215,8 @@ impl Panel {
         STATE.with(|s| {
             let mut st = State {
                 groups: view.panel.clone(),
+                accounts: view.accounts.clone(),
+                reshow: false,
                 made_at: view.made_at.clone(),
                 reading: false,
                 tab: Tab::Usage,
@@ -305,10 +313,15 @@ impl Panel {
     /// New numbers or a read starting/ending. Redraws only when something changed and the panel is open.
     pub fn update(&self, view: &View, reading: bool) {
         let changed = with(|s| {
-            if s.groups == view.panel && s.made_at == view.made_at && s.reading == reading {
+            if s.groups == view.panel
+                && s.accounts == view.accounts
+                && s.made_at == view.made_at
+                && s.reading == reading
+            {
                 return false;
             }
             s.groups = view.panel.clone();
+            s.accounts = view.accounts.clone();
             s.made_at = view.made_at.clone();
             s.reading = reading;
             s.relayout();
@@ -328,6 +341,11 @@ impl Panel {
     /// Whether the refresh button was clicked since the last call.
     pub fn take_refresh(&self) -> bool {
         with(|s| std::mem::take(&mut s.refresh)).unwrap_or(false)
+    }
+
+    /// Whether an account was renamed or hidden since the last call.
+    pub fn take_reshow(&self) -> bool {
+        with(|s| std::mem::take(&mut s.reshow)).unwrap_or(false)
     }
 
     /// Once a second: close an unpinned panel Windows refused to activate once something else takes the foreground,
@@ -478,10 +496,52 @@ pub fn flush_settings() {
     write_newest();
 }
 
+/// Renames or hides one account: asks for the name in a native window (outside the state: that window runs its own
+/// message loop), saves `accounts.toml`, then has the view made again.
+fn edit_account(hwnd: HWND, hit: Hit) {
+    let (Hit::Rename(i) | Hit::ToggleHidden(i)) = hit else {
+        return;
+    };
+    let Some(row) = with(|s| s.accounts.get(i).cloned()).flatten() else {
+        return;
+    };
+    let mut entry = AccountEntry {
+        vendor: row.vendor,
+        id: row.id.clone(),
+        name: None,
+        hidden: row.hidden,
+    };
+    // keep the name the user gave it; a login's own label is not a name
+    let path = config::config_path();
+    if let Ok(cfg) = config::Config::load() {
+        entry.name = cfg
+            .overrides
+            .iter()
+            .find(|e| e.vendor == row.vendor && e.id == row.id)
+            .and_then(|e| e.name.clone());
+    }
+    match hit {
+        Hit::Rename(_) => {
+            let Some(name) = dialog::ask_name(hwnd, "이름 바꾸기", &row.name) else {
+                return;
+            };
+            entry.name = Some(name);
+        }
+        _ => entry.hidden = !entry.hidden,
+    }
+    if config::save_account(&path, entry).is_ok() {
+        with(|s| s.reshow = true);
+    }
+}
+
 /// What a click on `hit` does.
 fn act(hwnd: HWND, hit: Hit) {
     if hit == Hit::Close {
         dismiss(hwnd);
+        return;
+    }
+    if matches!(hit, Hit::Rename(_) | Hit::ToggleHidden(_)) {
+        edit_account(hwnd, hit);
         return;
     }
     let job = with(|s| {
@@ -528,7 +588,7 @@ fn act(hwnd: HWND, hit: Hit) {
                 s.ui.compact = compact;
                 save = true;
             }
-            Hit::Close => {}
+            Hit::Close | Hit::Rename(_) | Hit::ToggleHidden(_) => {}
         }
         s.relayout();
         (save.then(|| s.ui.clone()), replace, activate)
@@ -561,12 +621,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_ACTIVATE => {
             if (wp & 0xFFFF) as u32 == WA_INACTIVE {
-                // a pinned panel stays; an unpinned one closes like a flyout
+                // a pinned panel stays; an unpinned one closes like a flyout, but not for its own name window
                 if with(|s| {
                     s.active = false;
                     !s.ui.pinned
                 })
                 .unwrap_or(true)
+                    && !dialog::is_open()
                 {
                     hide(hwnd, true);
                 }
@@ -1044,6 +1105,22 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
                 };
                 c.round(knob, knob_rad, knob_colour, 1.0);
             }
+            Item::Action { r, hit, .. } => {
+                let bb = b(r);
+                let rad = match st {
+                    PanelStyle::Terminal => 3.0 * s,
+                    PanelStyle::Dots | PanelStyle::Rings => bb.h() / 2.0,
+                    PanelStyle::Slate => 7.0 * s,
+                };
+                if filled {
+                    c.round(bb, rad, t.seg, 1.0);
+                } else {
+                    c.outline(bb, rad, hairline, t.border, None);
+                }
+                if hover == Some(*hit) {
+                    c.round(bb, rad, t.tint, 0.08);
+                }
+            }
             Item::Text { .. } | Item::Wrapped { .. } => {}
             other => draw::shape(&mut c, other, t, b, s, t.text),
         }
@@ -1097,6 +1174,10 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
                     DT_LEFT
                 };
                 c.text(b(r), text, font.0, colour, LINE | a);
+            }
+            Item::Action { r, text, hit } => {
+                let colour = if hover == Some(*hit) { t.text } else { t.text2 };
+                c.text(b(r), text, f.small.0, colour, LINE | DT_CENTER);
             }
             Item::Choice { r, options, selected } => {
                 let ow = r.w / options.len().max(1) as i32;
@@ -1214,9 +1295,36 @@ pub(crate) mod tests {
             (PanelStyle::Dots, "dots"),
             (PanelStyle::Terminal, "terminal"),
         ];
+        let row = |vendor, id: &str, name: &str, status: &str, logged_in, hidden| AccountRow {
+            vendor,
+            id: id.into(),
+            name: name.into(),
+            status: status.into(),
+            logged_in,
+            hidden,
+        };
+        let accounts = [
+            row(Vendor::Claude, "id:a", "개인", "지금 로그인됨 · 방금", true, false),
+            row(Vendor::Claude, "id:b", "회사", "3시간 전", false, true),
+            row(Vendor::Codex, "codex", "default", "34분 전", false, false),
+            row(
+                Vendor::Agy,
+                "id:c",
+                "ab…1@gmail.com",
+                "지금 로그인됨 · 2분 전",
+                true,
+                false,
+            ),
+            row(Vendor::Agy, "id:d", "cd…2@gmail.com", "값 없음", false, false),
+            row(Vendor::OpenCode, "opencode", "default", "방금", false, false),
+        ];
         for (style, sname) in styles {
             for (mode, dark, scale) in [("dark", true, 1.0), ("light", false, 1.5)] {
-                for (tab, tname) in [(Tab::Usage, "usage"), (Tab::Settings, "settings")] {
+                for (tab, tname) in [
+                    (Tab::Usage, "usage"),
+                    (Tab::Accounts, "accounts"),
+                    (Tab::Settings, "settings"),
+                ] {
                     if tab == Tab::Settings && !dark {
                         continue;
                     }
@@ -1227,6 +1335,7 @@ pub(crate) mod tests {
                     };
                     let layout = panel_layout::layout(&Input {
                         groups: &groups,
+                        accounts: &accounts,
                         made_at: "16:10",
                         reading: false,
                         tab,

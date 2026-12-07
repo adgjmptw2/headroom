@@ -4,7 +4,7 @@
 //! a screen.
 
 use crate::model::Vendor;
-use crate::tray_view::{Level, PanelGroup, PanelRow};
+use crate::tray_view::{AccountRow, Level, PanelGroup, PanelRow};
 use crate::ui_config::{BarStyle, PanelStyle, ThemeChoice, UiConfig, WidgetMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +36,7 @@ impl Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Usage,
+    Accounts,
     Settings,
 }
 
@@ -54,6 +55,10 @@ pub enum Hit {
     Widget(WidgetMode),
     /// The widget leaves out the time left.
     Compact(bool),
+    /// Rename the account at this index of `Input::accounts`.
+    Rename(usize),
+    /// Hide or show the account at this index of `Input::accounts`.
+    ToggleHidden(usize),
 }
 
 /// Text colour roles; the window maps them to the theme.
@@ -201,6 +206,12 @@ pub enum Item {
     Rule {
         r: Rect,
     },
+    /// A small text button.
+    Action {
+        r: Rect,
+        text: String,
+        hit: Hit,
+    },
 }
 
 impl Item {
@@ -222,6 +233,7 @@ impl Item {
             | Item::Tab { r, .. }
             | Item::Choice { r, .. }
             | Item::Switch { r, .. }
+            | Item::Action { r, .. }
             | Item::Rule { r } => *r,
         }
     }
@@ -257,6 +269,8 @@ impl Layout {
 /// What the panel shows.
 pub struct Input<'a> {
     pub groups: &'a [PanelGroup],
+    /// Every account, for the 계정 tab.
+    pub accounts: &'a [AccountRow],
     pub made_at: &'a str,
     pub reading: bool,
     pub tab: Tab,
@@ -336,6 +350,7 @@ pub fn layout(input: &Input) -> Layout {
             PanelStyle::Dots => dots(&mut l, input.groups, y),
             PanelStyle::Terminal => terminal(&mut l, input.groups, y),
         },
+        Tab::Accounts => accounts(&mut l, input.accounts, y, st),
         Tab::Settings => settings(&mut l, input.ui, y),
     };
     let status = if input.reading {
@@ -416,7 +431,7 @@ fn chrome(l: &mut Layout, input: &Input) -> i32 {
         l.hits.push((r, hit));
         bx += bw + gap;
     }
-    let tabs = [("사용량", Tab::Usage), ("설정", Tab::Settings)];
+    let tabs = [("사용량", Tab::Usage), ("계정", Tab::Accounts), ("설정", Tab::Settings)];
     match st {
         PanelStyle::Slate | PanelStyle::Rings => {
             let track = Rect::new(12, header, WIDTH - 24, if st == PanelStyle::Slate { 32 } else { 30 });
@@ -424,7 +439,7 @@ fn chrome(l: &mut Layout, input: &Input) -> i32 {
                 r: track,
                 surface: Surface::Track,
             });
-            let tw = (track.w - 6) / 2;
+            let tw = (track.w - 6) / tabs.len() as i32;
             for (i, (name, tab)) in tabs.into_iter().enumerate() {
                 let r = Rect::new(track.x + 3 + i as i32 * tw, track.y + 3, tw, track.h - 6);
                 push_tab(l, r, name, input.tab == tab, tab);
@@ -872,6 +887,95 @@ fn terminal(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
     y + 2
 }
 
+/// The 계정 tab: a card per tool, a line per account with its name and state, and buttons to rename or hide it.
+fn accounts(l: &mut Layout, rows: &[AccountRow], mut y: i32, style: PanelStyle) -> i32 {
+    const HEAD: i32 = 38;
+    const ROW: i32 = 50;
+    const NAME_W: i32 = 52;
+    const HIDE_W: i32 = 60;
+    let pad = side(style);
+    if rows.is_empty() {
+        return nothing_yet(l, pad, y);
+    }
+    let cw = WIDTH - 2 * pad;
+    let (x0, w) = (pad + 14, cw - 28);
+    let mut first = true;
+    for vendor in [Vendor::Claude, Vendor::Codex, Vendor::Agy, Vendor::OpenCode] {
+        let mine: Vec<(usize, &AccountRow)> = rows.iter().enumerate().filter(|(_, r)| r.vendor == vendor).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        if !first {
+            y += 8;
+        }
+        first = false;
+        let card = Rect::new(pad, y, cw, HEAD + mine.len() as i32 * ROW);
+        l.items.push(Item::Panel {
+            r: card,
+            surface: Surface::Card,
+        });
+        l.items.push(Item::Logo {
+            r: Rect::new(x0, card.y + 11, 16, 16),
+            vendor,
+            mono: style == PanelStyle::Dots,
+        });
+        l.items.push(text(
+            Rect::new(x0 + 24, card.y + 8, w - 24, 22),
+            &crate::line::tool_label(vendor, ""),
+            Ink::Primary,
+            Font::Heading,
+            Align::Left,
+        ));
+        for (k, (i, row)) in mine.iter().enumerate() {
+            let ry = card.y + HEAD + k as i32 * ROW;
+            l.items.push(Item::Rule {
+                r: Rect::new(x0, ry, w, 1),
+            });
+            let hide_x = x0 + w - HIDE_W;
+            let name_x = hide_x - 6 - NAME_W;
+            let tw = name_x - 8 - x0;
+            l.items.push(text(
+                Rect::new(x0, ry + 8, tw, 18),
+                &row.name,
+                if row.hidden { Ink::Tertiary } else { Ink::Primary },
+                Font::Body,
+                Align::Left,
+            ));
+            l.items.push(text(
+                Rect::new(x0, ry + 27, tw, 15),
+                &row.status,
+                if row.logged_in && !row.hidden {
+                    Ink::Accent
+                } else {
+                    Ink::Tertiary
+                },
+                Font::Small,
+                Align::Left,
+            ));
+            let buttons = [
+                (name_x, NAME_W, "이름", Hit::Rename(*i)),
+                (
+                    hide_x,
+                    HIDE_W,
+                    if row.hidden { "보이기" } else { "숨기기" },
+                    Hit::ToggleHidden(*i),
+                ),
+            ];
+            for (bx, bw, label, hit) in buttons {
+                let r = Rect::new(bx, ry + 12, bw, 26);
+                l.items.push(Item::Action {
+                    r,
+                    text: label.into(),
+                    hit,
+                });
+                l.hits.push((r, hit));
+            }
+        }
+        y = card.bottom();
+    }
+    y
+}
+
 fn settings(l: &mut Layout, ui: &UiConfig, y: i32) -> i32 {
     const ROW: i32 = 52;
     let pad = side(ui.style);
@@ -1272,6 +1376,7 @@ mod tests {
     fn input<'a>(groups: &'a [PanelGroup], tab: Tab, ui: &'a UiConfig) -> Input<'a> {
         Input {
             groups,
+            accounts: &[],
             made_at: "16:10",
             reading: false,
             tab,
@@ -1637,6 +1742,60 @@ mod tests {
         assert_eq!(ring_number("100".into(), 25), (Font::Number, "100".into()));
         assert_eq!(ring_number("68".into(), 15), (Font::Tiny, "68".into()));
         assert_eq!(ring_number("68".into(), 16), (Font::Number, "68".into()));
+    }
+
+    #[test]
+    fn the_accounts_tab_lists_every_account_with_its_buttons() {
+        let row = |vendor, id: &str, name: &str, logged_in, hidden| AccountRow {
+            vendor,
+            id: id.into(),
+            name: name.into(),
+            status: if logged_in {
+                "지금 로그인됨 · 방금"
+            } else {
+                "3시간 전"
+            }
+            .into(),
+            logged_in,
+            hidden,
+        };
+        let rows = [
+            row(Vendor::Claude, "id:a", "개인", true, false),
+            row(Vendor::Claude, "id:b", "회사-아주-긴-이름-그대로-넣어-봄", false, true),
+            row(Vendor::Codex, "c:\\x", "default", false, false),
+            row(Vendor::Agy, "id:c", "ab…1@gmail.com", true, false),
+            row(Vendor::Agy, "id:d", "cd…2@gmail.com", false, false),
+            row(Vendor::OpenCode, "opencode", "default", false, false),
+        ];
+        for style in STYLES {
+            let ui = UiConfig {
+                style,
+                ..UiConfig::default()
+            };
+            let l = layout(&Input {
+                accounts: &rows,
+                ..input(&[], Tab::Accounts, &ui)
+            });
+            inside(&l, WIDTH);
+            assert!(l.h < 900, "{style:?}: {}", l.h);
+            for (i, r) in rows.iter().enumerate() {
+                for hit in [Hit::Rename(i), Hit::ToggleHidden(i)] {
+                    let (at, _) = l.hits.iter().find(|(_, h)| *h == hit).expect("a button per account");
+                    assert_eq!(l.hit(at.x + 2, at.y + 2), Some(hit), "{style:?}");
+                }
+                let hide = if r.hidden { "보이기" } else { "숨기기" };
+                assert!(l.items.iter().any(
+                    |it| matches!(it, Item::Action { text, hit, .. } if text == hide && *hit == Hit::ToggleHidden(i))
+                ));
+            }
+            // a card per tool, logos once each
+            let logos = l.items.iter().filter(|i| matches!(i, Item::Logo { .. })).count();
+            assert_eq!(logos, 4, "{style:?}");
+            // the three tabs are all there
+            for tab in [Tab::Usage, Tab::Accounts, Tab::Settings] {
+                assert!(l.hits.iter().any(|(_, h)| *h == Hit::Tab(tab)), "{style:?}");
+            }
+        }
     }
 
     #[test]
