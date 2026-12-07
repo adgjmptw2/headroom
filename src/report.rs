@@ -125,6 +125,10 @@ fn empty_note(vendor: Vendor, state: &State) -> String {
             Some(e) => format!("agy 조회 실패: {e}"),
             None => "아직 조회 안 함".to_owned(),
         },
+        Vendor::OpenCode => match &state.opencode_error {
+            Some(e) => e.clone(),
+            None => "아직 조회 안 함".to_owned(),
+        },
     }
 }
 

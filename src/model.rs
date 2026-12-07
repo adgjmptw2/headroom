@@ -6,6 +6,8 @@ pub enum Vendor {
     Claude,
     Codex,
     Agy,
+    /// OpenCode Go (its official usage endpoint).
+    OpenCode,
 }
 
 impl Vendor {
@@ -14,12 +16,15 @@ impl Vendor {
             Vendor::Claude => "claude",
             Vendor::Codex => "codex",
             Vendor::Agy => "agy",
+            Vendor::OpenCode => "opencode",
         }
     }
 }
 
 pub const FIVE_HOUR: &str = "five_hour";
 pub const WEEKLY: &str = "weekly";
+/// OpenCode Go's third limit (resets with the paid period).
+pub const MONTHLY: &str = "monthly";
 
 /// Window name from its length: `five_hour`, `weekly`, or `<minutes>m` for anything else.
 pub fn window_key(minutes: Option<u64>) -> String {
@@ -36,6 +41,7 @@ pub fn window_rank(window: &str) -> u64 {
     match window {
         FIVE_HOUR => 300,
         WEEKLY => 10_080,
+        MONTHLY => 43_200,
         w => w.strip_suffix('m').and_then(|n| n.parse().ok()).unwrap_or(u64::MAX),
     }
 }

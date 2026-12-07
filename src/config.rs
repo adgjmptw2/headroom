@@ -16,10 +16,15 @@
 //! [agy]
 //! enabled = true
 //! # exe = "C:/Users/me/AppData/Local/agy/bin/agy.exe"
+//!
+//! [opencode]
+//! enabled = true
+//! # auth = "~/.local/share/opencode/auth.json"
 //! ```
 //!
 //! Without the file (or without a section) each vendor has one `default` account: `CLAUDE_CONFIG_DIR` or
-//! `~/.claude`, `CODEX_HOME` or `~/.codex`, and agy if `agy.exe` is installed.
+//! `~/.claude`, `CODEX_HOME` or `~/.codex`, agy if `agy.exe` is installed, and OpenCode Go if OpenCode's login
+//! file exists (its `opencode-go` key is read only to ask OpenCode's usage endpoint, and never shown or stored).
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +34,7 @@ use crate::model::Vendor;
 use crate::paths;
 
 pub const AGY_ID: &str = "agy";
+pub const OPENCODE_ID: &str = "opencode";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +45,16 @@ struct FileCfg {
     codex: Vec<DirEntry>,
     #[serde(default)]
     agy: Option<AgyEntry>,
+    #[serde(default)]
+    opencode: Option<OpenCodeEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenCodeEntry {
+    #[serde(default = "yes")]
+    enabled: bool,
+    auth: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +91,8 @@ pub struct Config {
     pub from_file: bool,
     pub accounts: Vec<Account>,
     pub agy_exe: Option<PathBuf>,
+    /// OpenCode's login file, when OpenCode Go is shown.
+    pub opencode_auth: Option<PathBuf>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -93,6 +111,14 @@ pub fn default_claude_dir() -> PathBuf {
 /// The folder Codex uses in this environment.
 pub fn default_codex_dir() -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| paths::home().join(".codex"))
+}
+
+/// OpenCode's login file: `$XDG_DATA_HOME/opencode/auth.json`, else `~/.local/share/opencode/auth.json`.
+pub fn default_opencode_auth() -> PathBuf {
+    env_dir("XDG_DATA_HOME")
+        .unwrap_or_else(|| paths::home().join(".local").join("share"))
+        .join("opencode")
+        .join("auth.json")
 }
 
 /// `%LOCALAPPDATA%\agy\bin\agy.exe`, then `agy.exe` on PATH.
@@ -142,11 +168,28 @@ impl Config {
                 dir: None,
             });
         }
+        let oc = file.opencode.unwrap_or(OpenCodeEntry {
+            enabled: true,
+            auth: None,
+        });
+        let opencode_auth = oc
+            .enabled
+            .then(|| oc.auth.as_deref().map_or_else(default_opencode_auth, paths::expand))
+            .filter(|p| p.is_file());
+        if opencode_auth.is_some() {
+            accounts.push(Account {
+                vendor: Vendor::OpenCode,
+                id: OPENCODE_ID.to_owned(),
+                name: "default".to_owned(),
+                dir: None,
+            });
+        }
         Ok(Config {
             path,
             from_file: text.is_some(),
             accounts,
             agy_exe,
+            opencode_auth,
         })
     }
 
@@ -258,5 +301,24 @@ mod tests {
             cfg("[[claude]]\nname = \"a\"\ndir = \"C:/x\"\n[[claude]]\nname = \"b\"\ndir = \"c:\\\\X\\\\\"\n").is_err()
         );
         assert!(cfg("[[claude]]\nname = \"a\"\ndir = \"C:/x\"\ntoken = \"no\"\n").is_err());
+        assert!(cfg("[opencode]\nkey = \"no\"\n").is_err(), "keys never go in this file");
+    }
+
+    #[test]
+    fn opencode_needs_its_login_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let text = format!("[opencode]\nauth = '{}'\n", auth.display());
+        assert_eq!(
+            cfg(&text).unwrap().of(Vendor::OpenCode).count(),
+            0,
+            "no file, no account"
+        );
+        std::fs::write(&auth, "{}").unwrap();
+        let c = cfg(&text).unwrap();
+        assert_eq!(c.of(Vendor::OpenCode).next().unwrap().id, OPENCODE_ID);
+        assert_eq!(c.opencode_auth.as_deref(), Some(auth.as_path()));
+        let off = cfg(&format!("[opencode]\nenabled = false\nauth = '{}'\n", auth.display())).unwrap();
+        assert!(off.opencode_auth.is_none() && off.of(Vendor::OpenCode).count() == 0);
     }
 }

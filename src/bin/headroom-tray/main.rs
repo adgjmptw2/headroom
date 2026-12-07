@@ -10,6 +10,8 @@ mod draw;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
+mod logo;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod widget;

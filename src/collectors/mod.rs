@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod opencode;
 
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use crate::model::Vendor;
 use crate::store::Store;
 use crate::time;
 
+/// How to treat the tools that are asked rather than read from disk (agy, OpenCode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgyMode {
     /// Run when the cooldown has passed.
@@ -24,6 +26,8 @@ pub struct Report {
     pub codex_new: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agy: Option<AgyRun>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<AgyRun>,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,7 +39,8 @@ pub struct AgyRun {
     pub error: Option<String>,
 }
 
-/// Reads new Codex log events for every Codex account, then `agy usage` if asked or due.
+/// Reads new Codex log events for every Codex account, then OpenCode Go's usage endpoint and `agy usage` if asked or
+/// due.
 /// The store lock is held only to read cursors and to write results — never while reading logs or running agy —
 /// because Claude status lines wait on it.
 pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Result<Report> {
@@ -48,7 +53,7 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
             Some((acc.id.clone(), codex::scan(acc.dir.as_ref()?, &acc.id, since)))
         })
         .collect();
-    let agy_exe = {
+    let (agy_exe, oc_auth) = {
         let mut l = store.lock()?;
         for (id, samples) in scans {
             // another process may have moved the cursor while we were reading
@@ -72,9 +77,47 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
         if exe.is_some() {
             l.state.agy_started = Some(now_ms);
         }
+        // a quick HTTPS request: fine during a game too
+        let oc = cfg.opencode_auth.clone().filter(|_| match agy_mode {
+            AgyMode::Skip => false,
+            AgyMode::Force => opencode::due(&l.state, now_ms, true),
+            AgyMode::Auto => opencode::due(&l.state, now_ms, false),
+        });
+        if oc.is_some() {
+            l.state.opencode_asked = Some(now_ms);
+        }
         l.save_state()?;
-        exe.map(|e| (e, now_ms))
+        (exe.map(|e| (e, now_ms)), oc)
     };
+    if let Some(auth) = oc_auth {
+        let start = Instant::now();
+        let result = opencode::read(&auth, time::now_ms());
+        let ms = start.elapsed().as_millis() as u64;
+        let mut l = store.lock()?;
+        rep.opencode = Some(match result {
+            Ok(samples) => {
+                let new = l.record(&samples)?;
+                l.state.opencode_last_ok = Some(time::now_ms());
+                l.state.opencode_error = None;
+                AgyRun {
+                    ok: true,
+                    new,
+                    ms,
+                    error: None,
+                }
+            }
+            Err(e) => {
+                l.state.opencode_error = Some(e.clone());
+                AgyRun {
+                    ok: false,
+                    new: 0,
+                    ms,
+                    error: Some(e),
+                }
+            }
+        });
+        l.save_state()?;
+    }
     if let Some((exe, stamp)) = agy_exe {
         let start = Instant::now();
         let result = agy::run(&exe).and_then(|bytes| agy::parse(&bytes, time::now_ms()));

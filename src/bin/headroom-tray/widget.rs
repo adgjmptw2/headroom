@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use headroom::panel_layout::{self, Align, Font as Role, Ink, Item, Layout, Rect};
 use headroom::tray_view::{PanelGroup, View};
-use headroom::ui_config::{BarStyle, UiConfig, WidgetMode};
+use headroom::ui_config::{BarStyle, PanelStyle, ThemeChoice, UiConfig, WidgetMode};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
@@ -34,7 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::draw::{self, Box2, Canvas, Font, Rgb, Theme, mix};
+use crate::draw::{self, Box2, Canvas, Font, Rgb, Theme};
 use crate::panel;
 
 /// Sent after TrackMouseEvent(TME_LEAVE) when the mouse leaves (declared in the Controls headers).
@@ -45,6 +45,8 @@ const CHECK_EVERY: Duration = Duration::from_millis(1000);
 const MIN_TASKS: i32 = 200;
 /// The floating strip's distance from the work area's edges (96-DPI pixels).
 const FLOAT_GAP: i32 = 8;
+/// Height of the floating strip (96-DPI pixels).
+const FLOAT_H: i32 = 40;
 /// How often a floating widget looks for a running game (a process list snapshot).
 const GAME_CHECK: Duration = Duration::from_secs(5);
 
@@ -56,6 +58,9 @@ struct State {
     mode: WidgetMode,
     compact: bool,
     bars: BarStyle,
+    style: PanelStyle,
+    /// The floating strip follows this; inside the taskbar it follows the taskbar's own theme.
+    theme: ThemeChoice,
     dark: bool,
     scale: f64,
     layout: Layout,
@@ -105,9 +110,11 @@ impl Widget {
                 mode: WidgetMode::Off,
                 compact: false,
                 bars: BarStyle::default(),
+                style: PanelStyle::default(),
+                theme: ThemeChoice::default(),
                 dark: true,
                 scale: 1.0,
-                layout: panel_layout::widget_layout(&[], 36, false, BarStyle::default()),
+                layout: panel_layout::widget_layout(&[], 36, false, BarStyle::default(), PanelStyle::default()),
                 hover: false,
                 tracking: false,
                 clicked: false,
@@ -123,11 +130,18 @@ impl Widget {
     /// New numbers or settings. Takes effect at once.
     pub fn set(&self, view: &View, ui: &UiConfig) {
         let changed = with(|s| {
-            let changed = s.groups != view.panel || s.mode != ui.widget || s.compact != ui.compact || s.bars != ui.bars;
+            let changed = s.groups != view.panel
+                || s.mode != ui.widget
+                || s.compact != ui.compact
+                || s.bars != ui.bars
+                || s.style != ui.style
+                || s.theme != ui.theme;
             s.groups = view.panel.clone();
             s.mode = ui.widget;
             s.compact = ui.compact;
             s.bars = ui.bars;
+            s.style = ui.style;
+            s.theme = ui.theme;
             if changed {
                 s.dirty = true;
                 s.checked = None;
@@ -215,7 +229,7 @@ impl Widget {
                 let lh = panel_layout::widget_height((f64::from(tbr.h) / scale).round() as i32);
                 if s.dirty || s.scale != scale || s.dark != dark || s.layout.h != lh {
                     s.dirty = true;
-                    s.layout = panel_layout::widget_layout(&s.groups, lh, s.compact, s.bars);
+                    s.layout = panel_layout::widget_layout(&s.groups, lh, s.compact, s.bars, s.style);
                 }
                 s.scale = scale;
                 s.dark = dark;
@@ -289,11 +303,15 @@ impl Widget {
                 }
                 return true;
             }
-            let dark = system_dark();
+            let dark = match with(|s| s.theme).unwrap_or_default() {
+                ThemeChoice::System => system_dark(),
+                ThemeChoice::Dark => true,
+                ThemeChoice::Light => false,
+            };
             let job = with(|s| {
                 if s.dirty || s.scale != scale || s.dark != dark || s.made_for != WidgetMode::Floating {
                     s.dirty = true;
-                    s.layout = panel_layout::widget_layout(&s.groups, 32, s.compact, s.bars);
+                    s.layout = panel_layout::widget_layout(&s.groups, FLOAT_H, s.compact, s.bars, s.style);
                 }
                 s.scale = scale;
                 s.dark = dark;
@@ -432,7 +450,8 @@ fn px(v: i32, scale: f64) -> i32 {
 fn redraw(hwnd: HWND) -> bool {
     let Some(canvas) = with(|s| {
         s.dirty = false;
-        render(&s.layout, s.scale, s.dark, s.hover, s.made_for == WidgetMode::Floating)
+        let t = Theme::new(s.style, s.dark);
+        render(&s.layout, s.scale, &t, s.hover, s.made_for == WidgetMode::Floating)
     })
     .flatten() else {
         return false;
@@ -526,129 +545,60 @@ fn system_dark() -> bool {
     !(ok && data != 0)
 }
 
-/// Premultiplied "over": `rgb` at `a` on top of pixel `i`.
-fn over(p: &mut [u8], i: usize, rgb: Rgb, a: f64) {
-    if a <= 0.0 {
-        return;
-    }
-    for k in 0..3 {
-        p[i + k] = (f64::from(rgb[2 - k]) * a + f64::from(p[i + k]) * (1.0 - a)).round() as u8;
-    }
-    p[i + 3] = (255.0 * a + f64::from(p[i + 3]) * (1.0 - a)).round() as u8;
-}
-
-fn over_round(c: &mut Canvas, b: Box2, radius: f64, rgb: Rgb, opacity: f64) {
-    let (w, h) = (c.w, c.h);
-    let p = c.pixels();
-    for y in (b.y0.floor() as i32).max(0)..(b.y1.ceil() as i32).min(h) {
-        for x in (b.x0.floor() as i32).max(0)..(b.x1.ceil() as i32).min(w) {
-            let a = (0.5 - b.distance(f64::from(x) + 0.5, f64::from(y) + 0.5, radius)).clamp(0.0, 1.0) * opacity;
-            over(p, ((y * w + x) * 4) as usize, rgb, a);
-        }
-    }
-}
-
 /// The widget on a transparent background: shapes composited directly, text through a grey-scale coverage mask
 /// (ClearType's colour fringes would show where the taskbar shows through).
-pub fn render(layout: &Layout, scale: f64, dark: bool, hover: bool, floating: bool) -> Option<Canvas> {
+pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: bool, floating: bool) -> Option<Canvas> {
     let s = scale;
     let (w, h) = (px(layout.w, s), px(layout.h, s));
     let mut out = Canvas::new(w, h)?;
     let mut mask = Canvas::new(w, h)?;
     // alpha 1 everywhere: clicks land on the widget instead of falling through to the taskbar
-    for px in out.pixels().as_chunks_mut::<4>().0.iter_mut() {
-        *px = [0, 0, 0, 1];
-    }
-    mask.clear([0, 0, 0]);
-    let t = Theme::new(dark);
-    let (tint, text, text2): (Rgb, Rgb, Rgb) = if dark {
-        ([255, 255, 255], [242, 242, 242], [175, 175, 180])
-    } else {
-        ([0, 0, 0], [20, 20, 20], [80, 80, 86])
-    };
+    out.fill([0, 0, 0], 1);
+    mask.fill([0, 0, 0], 255);
     let b = |r: &Rect| Box2::of(r, s, 0);
+    let all = b(&Rect::new(0, 0, layout.w, layout.h));
     if floating {
         // over other windows: its own rounded card, so the text never sits on a busy background
-        let all = b(&Rect::new(0, 0, layout.w, layout.h));
-        over_round(&mut out, all, 9.0 * s, t.shell_border, 0.96);
-        over_round(&mut out, all.inset(s.max(1.0)), 8.0 * s, t.shell, 1.0);
+        out.round(all, t.strip_radius * s, t.border, 0.96);
+        out.round(all.inset(s.max(1.0)), (t.strip_radius - 1.0).max(0.0) * s, t.shell, 1.0);
     }
     if hover {
-        over_round(&mut out, b(&Rect::new(0, 0, layout.w, layout.h)), 5.0 * s, tint, 0.10);
+        out.round(all, 5.0 * s, t.tint, 0.10);
     }
     for item in &layout.items {
-        match item {
-            Item::Mark { r, vendor } => {
-                let v = t.vendor(*vendor);
-                over_round(&mut out, b(r), 4.0 * s, v, 0.28);
-            }
-            Item::Bar { r, used, level, style } => {
-                let bb = b(r);
-                let colour = t.level(*level);
-                let track = mix(if dark { [40, 40, 44] } else { [235, 235, 238] }, tint, 0.18);
-                match style {
-                    BarStyle::Solid => {
-                        over_round(&mut out, bb, bb.h() / 2.0, track, 0.9);
-                        if let Some(u) = used.filter(|u| *u > 0.0) {
-                            let fw = (bb.w() * u.min(100.0) / 100.0).max(bb.h());
-                            over_round(&mut out, Box2 { x1: bb.x0 + fw, ..bb }, bb.h() / 2.0, colour, 1.0);
-                        }
-                    }
-                    BarStyle::Segments => {
-                        let gap = 1.0 * s;
-                        let sw = (bb.w() - gap * 9.0) / 10.0;
-                        let lit = used.map_or(0, |u| ((u.clamp(0.0, 100.0) / 10.0).ceil() as usize).min(10));
-                        for i in 0..10 {
-                            let x0 = bb.x0 + i as f64 * (sw + gap);
-                            let seg = Box2 { x0, x1: x0 + sw, ..bb };
-                            if i < lit {
-                                over_round(&mut out, seg, s, colour, 1.0);
-                            } else {
-                                over_round(&mut out, seg, s, track, 0.9);
-                            }
-                        }
-                    }
-                }
-            }
-            Item::Rule { r } => over_round(&mut out, b(r), 0.0, tint, 0.22),
-            _ => {}
-        }
+        draw::shape(&mut out, item, t, b, s, t.text);
     }
     // text: white on black into the mask, then each piece composited in its own colour
-    let number = Font::new("Consolas", 11.5, 700, s, false);
-    let tiny = Font::new("Consolas", 10.0, 400, s, false);
-    let letter = Font::new("Segoe UI", 9.5, 700, s, false);
+    let (face, weight) = match t.style {
+        PanelStyle::Slate | PanelStyle::Rings => ("Segoe UI", 600),
+        PanelStyle::Dots | PanelStyle::Terminal => ("Consolas", 700),
+    };
+    let number = Font::new(face, if weight == 600 { 12.5 } else { 11.5 }, weight, s, false);
+    let tiny = Font::new(face, if weight == 600 { 10.5 } else { 10.0 }, 400, s, false);
     let mut pieces: Vec<(Box2, Rgb)> = Vec::new();
     for item in &layout.items {
-        match item {
-            Item::Text {
-                r,
-                text: s_text,
-                ink,
-                font,
-                align,
-            } => {
-                let f = if *font == Role::Tiny { &tiny } else { &number };
-                let a = match align {
-                    Align::Left => DT_LEFT,
-                    Align::Right => DT_RIGHT,
-                    Align::Center => DT_CENTER,
-                };
-                let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | a;
-                mask.text(b(r), s_text, f.0, [255, 255, 255], flags);
-                let colour = match ink {
-                    Ink::Level(l) => t.level(*l),
-                    Ink::Secondary | Ink::Tertiary => text2,
-                    Ink::Primary | Ink::Accent => text,
-                };
-                pieces.push((b(r), colour));
-            }
-            Item::Mark { r, vendor } => {
-                let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
-                mask.text(b(r), draw::vendor_letter(*vendor), letter.0, [255, 255, 255], flags);
-                pieces.push((b(r), mix(t.vendor(*vendor), text, 0.25)));
-            }
-            _ => {}
+        if let Item::Text {
+            r,
+            text: s_text,
+            ink,
+            font,
+            align,
+        } = item
+        {
+            let f = if *font == Role::Tiny { &tiny } else { &number };
+            let a = match align {
+                Align::Left => DT_LEFT,
+                Align::Right => DT_RIGHT,
+                Align::Center => DT_CENTER,
+            };
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | a;
+            mask.text(b(r), s_text, f.0, [255, 255, 255], flags);
+            let colour = match ink {
+                Ink::Level(l) => t.level(*l),
+                Ink::Secondary | Ink::Tertiary => t.text2,
+                Ink::Primary | Ink::Accent => t.text,
+            };
+            pieces.push((b(r), colour));
         }
     }
     // SAFETY: makes GDI finish drawing before the mask is read.
@@ -661,7 +611,7 @@ pub fn render(layout: &Layout, scale: f64, dark: bool, hover: bool, floating: bo
             for x in r.left.max(0)..r.right.min(w) {
                 let i = ((y * w + x) * 4) as usize;
                 let cov = f64::from(m[i].max(m[i + 1]).max(m[i + 2])) / 255.0;
-                over(p, i, colour, cov);
+                draw::over(p, i, colour, cov);
             }
         }
     }
@@ -670,33 +620,41 @@ pub fn render(layout: &Layout, scale: f64, dark: bool, hover: bool, floating: bo
 
 #[cfg(test)]
 mod tests {
-    use headroom::ui_config::BarStyle;
-
     use super::*;
     use crate::panel::tests::{sample, write_ppm};
 
-    /// Draws the widget off screen over a dark and a light taskbar colour; HEADROOM_PREVIEW=<folder> writes them.
+    /// Draws the strip off screen in every style, floating and in the taskbar, dark and light; HEADROOM_PREVIEW=<folder>
+    /// writes them.
     #[test]
     fn draws_the_widget_off_screen() {
         let groups = sample();
-        for (name, dark, compact, bars, scale) in [
-            ("widget-dark", true, false, BarStyle::Segments, 1.0),
-            ("widget-dark-compact-solid", true, true, BarStyle::Solid, 1.0),
-            ("widget-light-150", false, false, BarStyle::Segments, 1.5),
-        ] {
-            let layout = panel_layout::widget_layout(&groups, 36, compact, bars);
-            let mut c = render(&layout, scale, dark, false, compact).expect("a bitmap");
-            let (w, h) = (c.w, c.h);
-            let p = c.pixels().to_vec();
-            assert!(
-                p.as_chunks::<4>().0.iter().all(|q| q[3] >= 1),
-                "{name}: clickable everywhere"
-            );
-            let inked = p.as_chunks::<4>().0.iter().filter(|q| q[3] > 128).count();
-            assert!(inked > 300, "{name}: drawn ({inked})");
-            if let Ok(dir) = std::env::var("HEADROOM_PREVIEW") {
-                let bar = if dark { [16, 16, 18] } else { [230, 232, 236] };
-                write_ppm(&std::path::Path::new(&dir).join(format!("{name}.ppm")), w, h, &p, bar);
+        let styles = [
+            (PanelStyle::Slate, "slate"),
+            (PanelStyle::Rings, "rings"),
+            (PanelStyle::Dots, "dots"),
+            (PanelStyle::Terminal, "terminal"),
+        ];
+        for (style, sname) in styles {
+            for (mode, dark, floating, compact, scale, height) in [
+                ("float-dark", true, true, false, 1.0, FLOAT_H),
+                ("float-light", false, true, false, 1.5, FLOAT_H),
+                ("bar-dark-compact", true, false, true, 1.0, 26),
+            ] {
+                let name = format!("strip-{sname}-{mode}");
+                let layout = panel_layout::widget_layout(&groups, height, compact, BarStyle::Solid, style);
+                let mut c = render(&layout, scale, &Theme::new(style, dark), false, floating).expect("a bitmap");
+                let (w, h) = (c.w, c.h);
+                let p = c.pixels().to_vec();
+                assert!(
+                    p.as_chunks::<4>().0.iter().all(|q| q[3] >= 1),
+                    "{name}: clickable everywhere"
+                );
+                let inked = p.as_chunks::<4>().0.iter().filter(|q| q[3] > 128).count();
+                assert!(inked > 200, "{name}: drawn ({inked})");
+                if let Ok(dir) = std::env::var("HEADROOM_PREVIEW") {
+                    let bar = if dark { [18, 19, 22] } else { [230, 232, 236] };
+                    write_ppm(&std::path::Path::new(&dir).join(format!("{name}.ppm")), w, h, &p, bar);
+                }
             }
         }
     }

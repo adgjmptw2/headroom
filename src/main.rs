@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use headroom::accuracy;
 use headroom::collectors::{self, AgyMode};
 use headroom::config::{self, Config};
-use headroom::model::{FIVE_HOUR, Vendor, WEEKLY};
+use headroom::model::{FIVE_HOUR, MONTHLY, Vendor, WEEKLY};
 use headroom::predict::{self, Confidence, Outlook};
 use headroom::report::{self, AccountView};
 use headroom::setup::{self, Action};
@@ -250,6 +250,7 @@ fn print_status(views: &[AccountView], now_ms: i64) {
             let label = match w.window.as_str() {
                 FIVE_HOUR => "5시간".to_owned(),
                 WEEKLY => "주간".to_owned(),
+                MONTHLY => "월간".to_owned(),
                 other => other.to_owned(),
             };
             let reset = match w.resets_at_s {
@@ -327,6 +328,7 @@ fn stats(days: u32, as_json: bool) -> Result<(), String> {
         let window = match r.window.as_str() {
             FIVE_HOUR => "5시간".to_owned(),
             WEEKLY => "주간".to_owned(),
+            MONTHLY => "월간".to_owned(),
             w => w.to_owned(),
         };
         let by = match r.by.as_str() {
@@ -356,6 +358,7 @@ fn vendor_label(v: Vendor) -> &'static str {
         Vendor::Claude => "Claude",
         Vendor::Codex => "Codex",
         Vendor::Agy => "Antigravity",
+        Vendor::OpenCode => "OpenCode Go",
     }
 }
 

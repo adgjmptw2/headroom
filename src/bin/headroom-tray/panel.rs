@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use headroom::game_guard;
 use headroom::panel_layout::{self, Align, Font as Role, Hit, Ink, Input, Item, Layout, Rect, Surface, Tab};
 use headroom::tray_view::{PanelGroup, View};
-use headroom::ui_config::{self, BarStyle, ThemeChoice, UiConfig};
+use headroom::ui_config::{self, PanelStyle, ThemeChoice, UiConfig};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -141,7 +141,12 @@ impl State {
     }
 
     fn draw(&self) -> Option<Canvas> {
-        render(&self.layout, self.scale, &Theme::new(self.dark), self.hover)
+        render(
+            &self.layout,
+            self.scale,
+            &Theme::new(self.ui.style, self.dark),
+            self.hover,
+        )
     }
 }
 
@@ -499,6 +504,12 @@ fn act(hwnd: HWND, hit: Hit) {
             Hit::Tab(t) => {
                 replace = s.tab != t;
                 s.tab = t;
+            }
+            Hit::Style(st) => {
+                // a different size: the window is replaced, not just repainted
+                replace = s.ui.style != st;
+                s.ui.style = st;
+                save = true;
             }
             Hit::Theme(t) => {
                 s.ui.theme = t;
@@ -865,7 +876,7 @@ fn system_dark() -> bool {
     !(ok && data != 0)
 }
 
-/// The panel's fonts at one scale.
+/// The panel's fonts at one scale, in the style's face.
 struct Fonts {
     title: Font,
     heading: Font,
@@ -873,19 +884,19 @@ struct Fonts {
     small: Font,
     hero: Font,
     icon: Font,
-    mark: Font,
 }
 
 impl Fonts {
-    fn new(s: f64) -> Fonts {
+    fn new(style: PanelStyle, s: f64) -> Fonts {
+        let face = draw::face(style);
+        let mono = face == "Consolas";
         Fonts {
-            title: Font::new("Segoe UI", 15.0, 700, s, true),
-            heading: Font::new("Segoe UI", 13.0, 600, s, true),
-            body: Font::new("Segoe UI", 12.0, 400, s, true),
-            small: Font::new("Segoe UI", 11.0, 400, s, true),
-            hero: Font::new("Bahnschrift SemiBold", 22.0, 400, s, true),
+            title: Font::new(face, if mono { 14.0 } else { 15.0 }, 700, s, true),
+            heading: Font::new(face, 13.0, 600, s, true),
+            body: Font::new(face, if mono { 12.5 } else { 12.0 }, 400, s, true),
+            small: Font::new(face, 11.0, 400, s, true),
+            hero: Font::new(face, 20.0, 600, s, true),
             icon: Font::new("Segoe MDL2 Assets", 12.0, 400, s, true),
-            mark: Font::new("Segoe UI", 12.5, 700, s, true),
         }
     }
 
@@ -916,66 +927,106 @@ const LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
 /// The whole panel: surfaces and shapes first, then text, then the rounded edge and shadow.
 pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Option<Canvas> {
     let s = scale;
+    let st = t.style;
     let m = px(SHADOW, s);
     let (cw, ch) = (px(layout.w, s), px(layout.h, s));
     let mut c = Canvas::new(cw + 2 * m, ch + 2 * m)?;
-    c.clear(t.shell);
+    c.fill(t.shell, 255);
     let b = |r: &Rect| Box2::of(r, s, m);
     let hairline = s.max(1.0);
+    // cards and tiles are filled in slate and rings; dots and terminal draw only their edges
+    let filled = matches!(st, PanelStyle::Slate | PanelStyle::Rings);
     for item in &layout.items {
         match item {
             Item::Panel { r, surface } => {
-                let (bg, border, rad) = match surface {
-                    Surface::Card => (t.card, t.card_border, 10.0),
-                    Surface::Tile => (t.tile, t.tile_border, 8.0),
-                };
-                c.round(b(r), rad * s, border, 1.0);
-                c.round(b(r).inset(hairline), (rad - 1.0) * s, bg, 1.0);
+                let rad = t.card_radius * s;
+                match surface {
+                    Surface::Track => c.round(b(r), 9.0 * s, t.seg, 1.0),
+                    Surface::Card | Surface::Tile if filled => {
+                        let bg = if *surface == Surface::Tile { t.tile } else { t.card };
+                        c.round(b(r), rad, bg, 1.0);
+                    }
+                    Surface::Card | Surface::Tile => c.outline(b(r), rad, hairline, t.border, None),
+                }
             }
-            Item::Bar { r, used, level, style } => bar(&mut c, b(r), *used, t.level(*level), t.track, *style, s),
-            Item::Mark { r, vendor } => {
-                let v = t.vendor(*vendor);
-                c.round(b(r), 6.0 * s, v, 0.40);
-                c.round(b(r).inset(hairline), 5.0 * s, t.card, 1.0);
-                c.round(b(r).inset(hairline), 5.0 * s, v, 0.16);
+            Item::OutlineBox { r, gap_x, gap_w } => {
+                let bb = b(r);
+                let gap = (
+                    f64::from(m) + f64::from(*gap_x) * s,
+                    f64::from(m) + f64::from(gap_x + gap_w) * s,
+                    bb.y0 + 2.0 * hairline,
+                );
+                c.outline(bb, t.card_radius * s, hairline, t.border, Some(gap));
             }
             Item::Pill { r, ink: i, .. } => c.round(b(r), b(r).h() / 2.0, ink(t, *i), 0.15),
             Item::Button { r, on, hit, .. } => {
-                if hover == Some(*hit) {
-                    c.round(b(r), 7.0 * s, t.tint, 0.08);
-                } else if *on {
-                    c.round(b(r), 7.0 * s, t.accent, 0.12);
+                let bb = b(r);
+                let hovered = hover == Some(*hit);
+                match st {
+                    PanelStyle::Slate => {
+                        if hovered || *on {
+                            c.round(
+                                bb,
+                                7.0 * s,
+                                if *on { t.seg_on } else { t.tint },
+                                if *on { 1.0 } else { 0.08 },
+                            );
+                        }
+                    }
+                    PanelStyle::Rings => {
+                        c.round(bb, bb.h() / 2.0, t.card, 1.0);
+                        if hovered {
+                            c.round(bb, bb.h() / 2.0, t.tint, 0.08);
+                        }
+                    }
+                    PanelStyle::Dots | PanelStyle::Terminal => {
+                        let rad = if st == PanelStyle::Dots { bb.h() / 2.0 } else { 3.0 * s };
+                        let edge = if *on { t.accent } else { t.border };
+                        c.outline(bb, rad, hairline, edge, None);
+                        if hovered {
+                            c.round(bb, rad, t.tint, 0.08);
+                        }
+                    }
                 }
             }
-            Item::Tab { r, active, .. } => {
-                if *active {
-                    let u = b(r);
-                    let under = Box2 {
-                        x0: u.x0 + 4.0 * s,
-                        x1: u.x1 - 4.0 * s,
-                        y0: u.y1 - 2.0 * s,
-                        y1: u.y1,
-                    };
-                    c.round(under, s, t.accent, 1.0);
+            Item::Tab { r, active, hit, .. } => {
+                if matches!(st, PanelStyle::Slate | PanelStyle::Rings) {
+                    if *active {
+                        c.round(b(r), 7.0 * s, t.seg_on, 1.0);
+                    } else if hover == Some(*hit) {
+                        c.round(b(r), 7.0 * s, t.tint, 0.06);
+                    }
                 }
             }
             Item::Choice { r, options, selected } => {
-                c.round(b(r), 7.0 * s, t.tile_border, 1.0);
-                c.round(b(r).inset(hairline), 6.0 * s, t.tile, 1.0);
+                let rad = if st == PanelStyle::Terminal { 3.0 } else { 7.0 };
+                if filled {
+                    c.round(b(r), rad * s, t.seg, 1.0);
+                } else {
+                    c.outline(b(r), rad * s, hairline, t.border, None);
+                }
                 let ow = r.w / options.len().max(1) as i32;
                 for (i, (_, hit)) in options.iter().enumerate() {
                     let o = b(&Rect::new(r.x + ow * i as i32, r.y, ow, r.h)).inset(3.0 * s);
                     if i == *selected {
-                        c.round(o, 5.0 * s, t.card_border, 1.0);
-                        c.round(o.inset(hairline), 4.0 * s, t.card, 1.0);
+                        if filled {
+                            c.round(o, (rad - 2.0) * s, t.seg_on, 1.0);
+                        } else {
+                            c.round(o, (rad - 2.0).max(0.0) * s, t.accent, 0.18);
+                        }
                     } else if hover == Some(*hit) {
-                        c.round(o, 5.0 * s, t.tint, 0.06);
+                        c.round(o, (rad - 2.0).max(0.0) * s, t.tint, 0.06);
                     }
                 }
             }
             Item::Switch { r, on, .. } => {
                 let sw = b(r);
-                c.round(sw, sw.h() / 2.0, if *on { t.accent } else { t.track }, 1.0);
+                let (rad, knob_rad) = if st == PanelStyle::Terminal {
+                    (3.0 * s, 2.0 * s)
+                } else {
+                    (sw.h() / 2.0, (sw.h() - 4.0 * s) / 2.0)
+                };
+                c.round(sw, rad, if *on { t.accent } else { t.track }, 1.0);
                 let d = sw.h() - 4.0 * s;
                 let x0 = if *on { sw.x1 - 2.0 * s - d } else { sw.x0 + 2.0 * s };
                 let knob = Box2 {
@@ -984,13 +1035,20 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
                     y0: sw.y0 + 2.0 * s,
                     y1: sw.y0 + 2.0 * s + d,
                 };
-                c.round(knob, d / 2.0, [255, 255, 255], 1.0);
+                let knob_colour = if filled {
+                    [255, 255, 255]
+                } else if *on {
+                    t.shell
+                } else {
+                    t.text3
+                };
+                c.round(knob, knob_rad, knob_colour, 1.0);
             }
-            Item::Rule { r } => c.round(b(r), 0.0, t.card_border, 1.0),
             Item::Text { .. } | Item::Wrapped { .. } => {}
+            other => draw::shape(&mut c, other, t, b, s, t.text),
         }
     }
-    let f = Fonts::new(s);
+    let f = Fonts::new(st, s);
     for item in &layout.items {
         match item {
             Item::Text {
@@ -1014,13 +1072,6 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
                 t.text2,
                 DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX,
             ),
-            Item::Mark { r, vendor } => c.text(
-                b(r),
-                draw::vendor_letter(*vendor),
-                f.mark.0,
-                t.vendor(*vendor),
-                LINE | DT_CENTER,
-            ),
             Item::Pill { r, text, ink: i } => c.text(b(r), text, f.small.0, ink(t, *i), LINE | DT_CENTER),
             Item::Button { r, glyph, on, hit } => {
                 let colour = if *on {
@@ -1033,13 +1084,19 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
                 c.text(b(r), &glyph.to_string(), f.icon.0, colour, LINE | DT_CENTER);
             }
             Item::Tab { r, text, active, hit } => {
-                let colour = if *active || hover == Some(*hit) {
-                    t.text
-                } else {
-                    t.text3
+                let colour = match (st, *active) {
+                    (PanelStyle::Terminal, true) => t.accent,
+                    (_, true) => t.text,
+                    _ if hover == Some(*hit) => t.text,
+                    _ => t.text3,
                 };
                 let font = if *active { &f.heading } else { &f.body };
-                c.text(b(r), text, font.0, colour, LINE | DT_CENTER);
+                let a = if matches!(st, PanelStyle::Slate | PanelStyle::Rings) {
+                    DT_CENTER
+                } else {
+                    DT_LEFT
+                };
+                c.text(b(r), text, font.0, colour, LINE | a);
             }
             Item::Choice { r, options, selected } => {
                 let ow = r.w / options.len().max(1) as i32;
@@ -1058,42 +1115,20 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: Option<Hit>) -> Opt
     draw::finish_card(
         &mut c,
         card,
-        f64::from(panel_layout::RADIUS) * s,
+        f64::from(panel_layout::radius(st)) * s,
         s,
         m,
-        t.shell_border,
+        t.border,
         t.shadow,
     );
     Some(c)
-}
-
-/// A usage bar: ten segments (1 % already lights one) or one rounded line.
-fn bar(c: &mut Canvas, bb: Box2, used: Option<f64>, colour: draw::Rgb, track: draw::Rgb, style: BarStyle, s: f64) {
-    match style {
-        BarStyle::Solid => {
-            c.round(bb, bb.h() / 2.0, track, 1.0);
-            if let Some(u) = used.filter(|u| *u > 0.0) {
-                let fw = (bb.w() * u.min(100.0) / 100.0).max(bb.h());
-                c.round(Box2 { x1: bb.x0 + fw, ..bb }, bb.h() / 2.0, colour, 1.0);
-            }
-        }
-        BarStyle::Segments => {
-            let gap = 2.0 * s;
-            let sw = (bb.w() - gap * 9.0) / 10.0;
-            let lit = used.map_or(0, |u| ((u.clamp(0.0, 100.0) / 10.0).ceil() as usize).min(10));
-            for i in 0..10 {
-                let x0 = bb.x0 + i as f64 * (sw + gap);
-                let seg = Box2 { x0, x1: x0 + sw, ..bb };
-                c.round(seg, 1.5 * s, if i < lit { colour } else { track }, 1.0);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use headroom::model::Vendor;
     use headroom::tray_view::{Level, PanelRow};
+    use headroom::ui_config::BarStyle;
 
     use super::*;
 
@@ -1148,7 +1183,7 @@ pub(crate) mod tests {
                 "5분 전",
                 true,
                 vec![
-                    row("5시간", None, "초기화됨", "–"),
+                    row("5시간", Some(0.0), "초기화됨", ""),
                     row("주간", Some(38.0), "12/13 17:22 초기화", "6d 0h"),
                 ],
             ),
@@ -1167,42 +1202,49 @@ pub(crate) mod tests {
         std::fs::write(path, out).unwrap();
     }
 
-    /// Draws the panel off screen (no window). With HEADROOM_PREVIEW=<folder> it also writes the pictures there.
+    /// Draws the panel off screen (no window) in every style and mode. With HEADROOM_PREVIEW=<folder> it also writes
+    /// the pictures there.
     #[test]
     fn draws_the_card_off_screen() {
         let groups = sample();
-        for (name, dark, scale, tab, hover) in [
-            ("usage-dark-100", true, 1.0, Tab::Usage, Some(Hit::Pin)),
-            ("usage-light-150", false, 1.5, Tab::Usage, None),
-            (
-                "settings-dark-100",
-                true,
-                1.0,
-                Tab::Settings,
-                Some(Hit::Theme(ThemeChoice::Light)),
-            ),
-        ] {
-            let ui = UiConfig {
-                bars: if dark { BarStyle::Segments } else { BarStyle::Solid },
-                ..UiConfig::default()
-            };
-            let layout = panel_layout::layout(&Input {
-                groups: &groups,
-                made_at: "16:10",
-                reading: false,
-                tab,
-                ui: &ui,
-            });
-            let mut c = render(&layout, scale, &Theme::new(dark), hover).expect("a bitmap");
-            let (w, h, m) = (c.w, c.h, px(SHADOW, scale));
-            let p = c.pixels().to_vec();
-            let alpha = |x: i32, y: i32| p[((y * w + x) * 4 + 3) as usize];
-            assert_eq!(alpha(0, 0), 0, "{name}: clear beyond the shadow");
-            assert_eq!(alpha(w / 2, m + px(30, scale)), 255, "{name}: the card is opaque");
-            assert!(alpha(w / 2, h - m / 2) > 0, "{name}: shadow under the card");
-            if let Ok(dir) = std::env::var("HEADROOM_PREVIEW") {
-                let desk = if dark { [24, 52, 84] } else { [150, 175, 205] };
-                write_ppm(&std::path::Path::new(&dir).join(format!("{name}.ppm")), w, h, &p, desk);
+        let styles = [
+            (PanelStyle::Slate, "slate"),
+            (PanelStyle::Rings, "rings"),
+            (PanelStyle::Dots, "dots"),
+            (PanelStyle::Terminal, "terminal"),
+        ];
+        for (style, sname) in styles {
+            for (mode, dark, scale) in [("dark", true, 1.0), ("light", false, 1.5)] {
+                for (tab, tname) in [(Tab::Usage, "usage"), (Tab::Settings, "settings")] {
+                    if tab == Tab::Settings && !dark {
+                        continue;
+                    }
+                    let ui = UiConfig {
+                        style,
+                        bars: if dark { BarStyle::Solid } else { BarStyle::Segments },
+                        ..UiConfig::default()
+                    };
+                    let layout = panel_layout::layout(&Input {
+                        groups: &groups,
+                        made_at: "16:10",
+                        reading: false,
+                        tab,
+                        ui: &ui,
+                    });
+                    let name = format!("{sname}-{tname}-{mode}");
+                    let hover = Some(Hit::Refresh);
+                    let mut c = render(&layout, scale, &Theme::new(style, dark), hover).expect("a bitmap");
+                    let (w, h, m) = (c.w, c.h, px(SHADOW, scale));
+                    let p = c.pixels().to_vec();
+                    let alpha = |x: i32, y: i32| p[((y * w + x) * 4 + 3) as usize];
+                    assert_eq!(alpha(0, 0), 0, "{name}: clear beyond the shadow");
+                    assert_eq!(alpha(w / 2, m + px(30, scale)), 255, "{name}: the card is opaque");
+                    assert!(alpha(w / 2, h - m / 2) > 0, "{name}: shadow under the card");
+                    if let Ok(dir) = std::env::var("HEADROOM_PREVIEW") {
+                        let desk = if dark { [46, 58, 71] } else { [201, 214, 227] };
+                        write_ppm(&std::path::Path::new(&dir).join(format!("{name}.ppm")), w, h, &p, desk);
+                    }
+                }
             }
         }
     }

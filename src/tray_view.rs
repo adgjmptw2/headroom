@@ -5,7 +5,7 @@
 //! `headroom status`.
 
 use crate::line;
-use crate::model::{FIVE_HOUR, Vendor, WEEKLY};
+use crate::model::{FIVE_HOUR, MONTHLY, Vendor, WEEKLY};
 use crate::predict::{self, FULL};
 use crate::report::{AccountView, WindowView};
 use crate::time;
@@ -32,12 +32,13 @@ pub enum Tone {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelRow {
     pub label: &'static str,
-    /// `None` when the window reset after the reading: the real value is lower and not known until read again.
+    /// `Some(0.0)` once the window reset after the reading (nothing used in the new window yet); `None` draws an
+    /// empty track.
     pub used: Option<f64>,
     pub level: Level,
     /// `17:48 초기화`, `초기화됨`, or empty when the tool gave no reset time.
     pub note: String,
-    /// Time left until the reset: `20m`, `2h 41m`, `4d 13h`; `–` when unknown or passed.
+    /// Time left until the reset: `20m`, `2h 41m`, `4d 13h`; empty when unknown or passed.
     pub countdown: String,
 }
 
@@ -101,6 +102,7 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
             Vendor::Claude => "Claude",
             Vendor::Codex => "GPT",
             Vendor::Agy => "Gemini",
+            Vendor::OpenCode => "OpenCode",
         };
         if v.windows.is_empty() {
             rows.push(format!(
@@ -112,13 +114,13 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
         }
         let mut cells = Vec::new();
         for w in &v.windows {
-            let label = match w.window.as_str() {
-                FIVE_HOUR => "5시간",
-                WEEKLY => "주간",
-                other => other,
-            };
+            let label = window_label(&w.window).unwrap_or(w.window.as_str());
             if w.reset_passed {
-                cells.push(format!("{label} 초기화됨"));
+                // a new window with nothing used yet
+                cells.push(format!("{label} 0%"));
+                if w.window == FIVE_HOUR {
+                    level = worse(level, Level::Ok);
+                }
                 continue;
             }
             let mut cell = format!("{label} {:.0}%", w.used_percent);
@@ -151,6 +153,16 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
     }
 }
 
+/// `5시간`, `주간`, `월간` for the windows the panel shows.
+fn window_label(window: &str) -> Option<&'static str> {
+    match window {
+        FIVE_HOUR => Some("5시간"),
+        WEEKLY => Some("주간"),
+        MONTHLY => Some("월간"),
+        _ => None,
+    }
+}
+
 fn level_of(used: f64) -> Level {
     if used >= 85.0 {
         Level::Danger
@@ -161,16 +173,12 @@ fn level_of(used: f64) -> Level {
     }
 }
 
-/// The panel's groups for one account: one per model group, 5-hour and weekly windows only.
+/// The panel's groups for one account: one per model group, 5-hour, weekly and monthly windows only.
 fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
     let suffix = if many { format!(" · {}", v.name) } else { String::new() };
     // (the tool's own group name, group, age of its newest reading)
     let mut out: Vec<(&str, PanelGroup, i64)> = Vec::new();
-    for w in v
-        .windows
-        .iter()
-        .filter(|w| matches!(w.window.as_str(), FIVE_HOUR | WEEKLY))
-    {
+    for w in v.windows.iter().filter(|w| window_label(&w.window).is_some()) {
         let raw = w.group.as_deref().unwrap_or("");
         let i = match out.iter().position(|(r, _, _)| *r == raw) {
             Some(i) => i,
@@ -221,14 +229,15 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
 }
 
 fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
-    let label = if w.window == FIVE_HOUR { "5시간" } else { "주간" };
+    let label = window_label(&w.window).unwrap_or("주간");
     if w.reset_passed {
+        // the next reset time is not known until the tool is read again
         return PanelRow {
             label,
-            used: None,
-            level: Level::Unknown,
+            used: Some(0.0),
+            level: Level::Ok,
             note: "초기화됨".to_owned(),
-            countdown: "–".to_owned(),
+            countdown: String::new(),
         };
     }
     PanelRow {
@@ -239,7 +248,7 @@ fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
             .resets_at_s
             .map(|r| format!("{} 초기화", time::local_short(r, now_ms)))
             .unwrap_or_default(),
-        countdown: w.resets_at_s.map_or_else(|| "–".to_owned(), |r| countdown(r, now_ms)),
+        countdown: w.resets_at_s.map(|r| countdown(r, now_ms)).unwrap_or_default(),
     }
 }
 
@@ -263,11 +272,11 @@ pub fn colour(level: Level) -> [u8; 3] {
     }
 }
 
-/// Time left until `resets_at_s`: `20m`, `2h 41m`, `4d 13h`; `–` once it passed.
+/// Time left until `resets_at_s`: `20m`, `2h 41m`, `4d 13h`; empty once it passed.
 pub fn countdown(resets_at_s: i64, now_ms: i64) -> String {
     let left_ms = resets_at_s * 1000 - now_ms;
     if left_ms <= 0 {
-        return "–".to_owned();
+        return String::new();
     }
     let m = (left_ms + 59_999) / 60_000; // round up: "0m" never shows while time is left
     match m {
@@ -391,8 +400,12 @@ mod tests {
         assert_eq!(claude.age, "방금");
         assert_eq!((claude.rows[0].label, claude.rows[0].level), ("5시간", Level::Warn));
         assert!(claude.rows[0].note.ends_with("초기화"), "{}", claude.rows[0].note);
-        assert_eq!(v.panel[1].rows[0].used, None, "reset since the reading");
-        assert_eq!(v.panel[1].rows[0].note, "초기화됨");
+        let reset = &v.panel[1].rows[0];
+        assert_eq!(reset.used, Some(0.0), "reset since the reading: a new window");
+        assert_eq!(
+            (reset.level, reset.note.as_str(), reset.countdown.as_str()),
+            (Level::Ok, "초기화됨", "")
+        );
         assert_eq!(
             (v.panel[3].rows[0].label, v.panel[3].rows[0].level),
             ("주간", Level::Danger)
@@ -420,6 +433,41 @@ mod tests {
         assert_eq!(v.panel[1].note.as_deref(), Some("아직 값 없음"));
         assert!(v.panel[1].rows.is_empty());
         assert_eq!(build(&[], &[], now).badge(), "–");
+    }
+
+    #[test]
+    fn a_reset_window_reads_zero_not_a_dash() {
+        let now = 1_796_620_000_000;
+        let mut gone = window(FIVE_HOUR, 60.0);
+        gone.reset_passed = true;
+        let mut month = window(MONTHLY, 50.0);
+        month.reset_passed = false;
+        let v = build(&[account(Vendor::OpenCode, vec![gone, month])], &[], now);
+        assert_eq!((v.level, v.badge()), (Level::Ok, "0".to_owned()));
+        assert!(
+            v.rows[0].starts_with("OpenCode") && v.rows[0].contains("5시간 0%"),
+            "{}",
+            v.rows[0]
+        );
+        let labels: Vec<_> = v.panel[0].rows.iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["5시간", "월간"]);
+        // a live reading elsewhere still decides the colour
+        let v = build(
+            &[
+                account(
+                    Vendor::Codex,
+                    vec![{
+                        let mut g = window(FIVE_HOUR, 60.0);
+                        g.reset_passed = true;
+                        g
+                    }],
+                ),
+                account(Vendor::Claude, vec![window(FIVE_HOUR, 74.0)]),
+            ],
+            &[],
+            now,
+        );
+        assert_eq!((v.level, v.badge()), (Level::Warn, "74".to_owned()));
     }
 
     #[test]
@@ -453,7 +501,7 @@ mod tests {
         assert_eq!(countdown(now / 1000 + 30, now), "1m");
         assert_eq!(countdown(now / 1000 + 2 * 3600 + 41 * 60, now), "2h 41m");
         assert_eq!(countdown(now / 1000 + 4 * 86_400 + 13 * 3600, now), "4d 13h");
-        assert_eq!(countdown(now / 1000 - 5, now), "–");
+        assert_eq!(countdown(now / 1000 - 5, now), "");
         assert_eq!(level_of(59.0), Level::Ok);
         assert_eq!(level_of(60.0), Level::Warn);
         assert_eq!(level_of(85.0), Level::Danger);

@@ -17,6 +17,7 @@ tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_Networking_WinHttp",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -35,4 +36,5 @@ windows-sys = { version = "0.61", features = [
 tray-icon = "0.28"
 
 [build-dependencies]
+resvg = { version = "0.45", default-features = false }
 embed-manifest = "1.5.1"

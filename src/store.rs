@@ -39,6 +39,13 @@ pub struct State {
     pub agy_last_fail: Option<i64>,
     #[serde(default)]
     pub agy_error: Option<String>,
+    /// OpenCode Go's usage endpoint: when it was last asked and last answered (epoch ms), and why it last failed.
+    #[serde(default)]
+    pub opencode_asked: Option<i64>,
+    #[serde(default)]
+    pub opencode_last_ok: Option<i64>,
+    #[serde(default)]
+    pub opencode_error: Option<String>,
     /// `statusLine` that `setup claude` replaced, per Claude account id (`null` = there was none).
     #[serde(default)]
     pub claude_previous_statusline: BTreeMap<String, serde_json::Value>,

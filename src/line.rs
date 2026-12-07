@@ -100,6 +100,7 @@ pub fn tool_label(vendor: Vendor, group: &str) -> String {
         Vendor::Agy if group.contains("Gemini") || group.is_empty() => "Gemini".to_owned(),
         // e.g. "Claude and GPT models" through agy: never just "Claude", that is the Claude Code account
         Vendor::Agy => format!("agy:{}", group.split_whitespace().next().unwrap_or("other")),
+        Vendor::OpenCode => "OpenCode".to_owned(),
     }
 }
 

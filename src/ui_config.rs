@@ -27,6 +27,21 @@ pub enum BarStyle {
     Solid,
 }
 
+/// How the panel and the taskbar strip are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelStyle {
+    /// Cards with bars.
+    #[default]
+    Slate,
+    /// Two rings per tool: 5 hours outside, the week inside.
+    Rings,
+    /// Dot-matrix numbers and dot bars, one accent colour.
+    Dots,
+    /// A terminal: fixed-width text and block bars.
+    Terminal,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WidgetMode {
@@ -44,6 +59,7 @@ pub enum WidgetMode {
 pub struct UiConfig {
     /// The panel stays open until closed, instead of closing when something else is clicked.
     pub pinned: bool,
+    pub style: PanelStyle,
     pub theme: ThemeChoice,
     pub bars: BarStyle,
     pub widget: WidgetMode,
@@ -58,6 +74,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         UiConfig {
             pinned: true,
+            style: PanelStyle::default(),
             theme: ThemeChoice::default(),
             bars: BarStyle::default(),
             widget: WidgetMode::default(),
@@ -110,6 +127,7 @@ mod tests {
         );
         let ui = UiConfig {
             pinned: false,
+            style: PanelStyle::Dots,
             theme: ThemeChoice::Light,
             bars: BarStyle::Solid,
             widget: WidgetMode::Floating,
@@ -123,9 +141,11 @@ mod tests {
         std::fs::write(&p, "theme = \"dark\"").unwrap();
         let partial = UiConfig::load_from(&p);
         assert_eq!(
-            (partial.theme, partial.pinned),
-            (ThemeChoice::Dark, true),
-            "missing keys take defaults"
+            (partial.theme, partial.pinned, partial.style),
+            (ThemeChoice::Dark, true, PanelStyle::Slate),
+            "missing keys take defaults (a file from before styles keeps working)"
         );
+        std::fs::write(&p, "style = \"terminal\"").unwrap();
+        assert_eq!(UiConfig::load_from(&p).style, PanelStyle::Terminal);
     }
 }

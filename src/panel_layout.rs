@@ -1,10 +1,11 @@
 //! The tray panel's layout in 96-DPI pixels inside the card (the window adds its shadow and multiplies by its
-//! scale): a header with buttons, tabs, and either the usage cards or the settings; plus where the panel sits next to
-//! the taskbar. Pure, so it is tested without a screen.
+//! scale): a header with buttons, tabs, and either the usage view or the settings; the taskbar strip; and where the
+//! panel sits next to the taskbar. One layout per style (slate, rings, dots, terminal). Pure, so it is tested without
+//! a screen.
 
 use crate::model::Vendor;
 use crate::tray_view::{Level, PanelGroup, PanelRow};
-use crate::ui_config::{BarStyle, ThemeChoice, UiConfig, WidgetMode};
+use crate::ui_config::{BarStyle, PanelStyle, ThemeChoice, UiConfig, WidgetMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -46,6 +47,7 @@ pub enum Hit {
     Refresh,
     Tab(Tab),
     Pinned,
+    Style(PanelStyle),
     Theme(ThemeChoice),
     Bars(BarStyle),
     /// Where the taskbar widget is.
@@ -72,11 +74,11 @@ pub enum Font {
     Heading,
     Body,
     Small,
-    /// The big percent in a tile.
+    /// The big percent.
     Hero,
-    /// Taskbar widget numbers (fixed-width digits).
+    /// Taskbar strip numbers.
     Number,
-    /// Taskbar widget time left.
+    /// Taskbar strip time left.
     Tiny,
 }
 
@@ -87,11 +89,12 @@ pub enum Align {
     Center,
 }
 
-/// Surfaces stacked on the panel: a raised card, and a recessed tile inside it.
+/// Surfaces on the panel: a raised card, a recessed tile, and the track behind segmented tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     Card,
     Tile,
+    Track,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,10 +123,51 @@ pub enum Item {
         level: Level,
         style: BarStyle,
     },
-    /// The tool's mark: a tinted rounded square with its letter.
-    Mark {
+    /// The tool's logo; `mono` draws it in the text colour.
+    Logo {
         r: Rect,
         vendor: Vendor,
+        mono: bool,
+    },
+    /// Two rings from 12 o'clock: the 5-hour window outside, the weekly one inside, `stroke` wide.
+    Ring {
+        r: Rect,
+        stroke: i32,
+        outer: Option<f64>,
+        outer_level: Level,
+        inner: Option<f64>,
+        inner_level: Level,
+    },
+    /// `count` dots as tall as `r`, spread over its width, one lit per 10 %.
+    DotBar {
+        r: Rect,
+        used: Option<f64>,
+        level: Level,
+        count: u8,
+    },
+    /// Digits, `%` and capitals in a 5×7 dot matrix as tall as `r`.
+    DotText {
+        r: Rect,
+        text: String,
+        ink: Ink,
+        align: Align,
+    },
+    /// Ten square cells, one lit per 10 %.
+    BlockBar {
+        r: Rect,
+        used: Option<f64>,
+        level: Level,
+    },
+    /// A hairline frame with a gap in its top edge for a label (`gap_x` .. `gap_x + gap_w`).
+    OutlineBox {
+        r: Rect,
+        gap_x: i32,
+        gap_w: i32,
+    },
+    /// A filled circle.
+    Dot {
+        r: Rect,
+        ink: Ink,
     },
     /// A small rounded label.
     Pill {
@@ -161,6 +205,30 @@ pub enum Item {
     },
 }
 
+impl Item {
+    pub fn rect(&self) -> Rect {
+        match self {
+            Item::Panel { r, .. }
+            | Item::Text { r, .. }
+            | Item::Wrapped { r, .. }
+            | Item::Bar { r, .. }
+            | Item::Logo { r, .. }
+            | Item::Ring { r, .. }
+            | Item::DotBar { r, .. }
+            | Item::DotText { r, .. }
+            | Item::BlockBar { r, .. }
+            | Item::OutlineBox { r, .. }
+            | Item::Dot { r, .. }
+            | Item::Pill { r, .. }
+            | Item::Button { r, .. }
+            | Item::Tab { r, .. }
+            | Item::Choice { r, .. }
+            | Item::Switch { r, .. }
+            | Item::Rule { r } => *r,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub w: i32,
@@ -176,6 +244,16 @@ impl Layout {
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
+
+    fn new(w: i32, h: i32) -> Layout {
+        Layout {
+            w,
+            h,
+            items: Vec::new(),
+            hits: Vec::new(),
+            drag: Rect::default(),
+        }
+    }
 }
 
 /// What the panel shows.
@@ -189,12 +267,6 @@ pub struct Input<'a> {
 
 /// Card width.
 pub const WIDTH: i32 = 360;
-/// Corner radius of the panel.
-pub const RADIUS: i32 = 12;
-const PAD: i32 = 12;
-const HEADER: i32 = 48;
-const TABS: i32 = 34;
-const TILE_H: i32 = 80;
 
 // Segoe MDL2 Assets glyphs
 const GLYPH_REFRESH: char = '\u{E72C}';
@@ -202,218 +274,627 @@ const GLYPH_PIN: char = '\u{E718}';
 const GLYPH_PINNED: char = '\u{E840}';
 const GLYPH_CLOSE: char = '\u{E8BB}';
 
+/// Corner radius of the panel card in each style.
+pub fn radius(style: PanelStyle) -> i32 {
+    match style {
+        PanelStyle::Slate => 14,
+        PanelStyle::Rings => 22,
+        PanelStyle::Dots => 20,
+        PanelStyle::Terminal => 8,
+    }
+}
+
+/// Space between the panel's edge and its content.
+fn side(style: PanelStyle) -> i32 {
+    match style {
+        PanelStyle::Slate | PanelStyle::Rings => 12,
+        PanelStyle::Dots => 18,
+        PanelStyle::Terminal => 14,
+    }
+}
+
+/// The percent as the user reads it: `78%`, `0%` for a new window, empty with nothing read.
+fn pct(row: &PanelRow) -> String {
+    row.used.map(|u| format!("{u:.0}%")).unwrap_or_default()
+}
+
+/// Time left, or why there is none (`초기화됨`).
+fn left_or_note(row: &PanelRow) -> &str {
+    if row.countdown.is_empty() {
+        &row.note
+    } else {
+        &row.countdown
+    }
+}
+
+fn find<'a>(g: &'a PanelGroup, label: &str) -> Option<&'a PanelRow> {
+    g.rows.iter().find(|r| r.label == label)
+}
+
+/// Width of `s` in a 12-pixel fixed-width face (Consolas): Latin narrow, Hangul wide.
+fn mono_w(s: &str) -> i32 {
+    s.chars().map(|c| if c.is_ascii() { 7 } else { 12 }).sum()
+}
+
+/// Width of `text` drawn by `DotText` `h` pixels tall.
+pub fn dot_text_w(text: &str, h: i32) -> i32 {
+    let cell = f64::from(h) / 7.0;
+    let n = text.chars().count() as f64;
+    if n == 0.0 {
+        0
+    } else {
+        (cell * (6.0 * n - 1.0)).ceil() as i32
+    }
+}
+
 pub fn layout(input: &Input) -> Layout {
-    let mut l = Layout {
-        w: WIDTH,
-        h: 0,
-        items: Vec::new(),
-        hits: Vec::new(),
-        drag: Rect::default(),
+    let st = input.ui.style;
+    let mut l = Layout::new(WIDTH, 0);
+    let mut y = chrome(&mut l, input);
+    y = match input.tab {
+        Tab::Usage => match st {
+            PanelStyle::Slate => slate(&mut l, input.groups, y, input.ui.bars),
+            PanelStyle::Rings => rings(&mut l, input.groups, y),
+            PanelStyle::Dots => dots(&mut l, input.groups, y),
+            PanelStyle::Terminal => terminal(&mut l, input.groups, y),
+        },
+        Tab::Settings => settings(&mut l, input.ui, y),
     };
-    // header
-    l.items.push(text(
-        Rect::new(16, 14, 100, 20),
-        "Headroom",
-        Ink::Primary,
-        Font::Title,
-        Align::Left,
-    ));
-    let tools = input.groups.iter().filter(|g| !g.rows.is_empty()).count();
-    if tools > 0 {
-        l.items.push(Item::Pill {
-            r: Rect::new(104, 15, 52, 18),
-            text: format!("{tools}개 도구"),
-            ink: Ink::Accent,
-        });
-    }
-    let buttons = [
-        (GLYPH_REFRESH, input.reading, Hit::Refresh),
-        (
-            if input.ui.pinned { GLYPH_PINNED } else { GLYPH_PIN },
-            input.ui.pinned,
-            Hit::Pin,
-        ),
-        (GLYPH_CLOSE, false, Hit::Close),
-    ];
-    let mut bx = WIDTH - PAD - 28 * buttons.len() as i32 - 4 * (buttons.len() as i32 - 1);
-    l.drag = Rect::new(0, 0, bx - 4, HEADER);
-    for (glyph, on, hit) in buttons {
-        let r = Rect::new(bx, 10, 28, 28);
-        l.items.push(Item::Button { r, glyph, on, hit });
-        l.hits.push((r, hit));
-        bx += 32;
-    }
-    // tabs
-    let mut tx = 16;
-    for (name, tab, w) in [("사용량", Tab::Usage, 52), ("설정", Tab::Settings, 40)] {
-        let r = Rect::new(tx, HEADER, w, TABS);
-        l.items.push(Item::Tab {
-            r,
-            text: name.into(),
-            active: input.tab == tab,
-            hit: Hit::Tab(tab),
-        });
-        l.hits.push((r, Hit::Tab(tab)));
-        tx += w + 12;
-    }
     let status = if input.reading {
         "읽는 중…".to_owned()
     } else {
         format!("{} 기준", input.made_at)
     };
     l.items.push(text(
-        Rect::new(WIDTH - 16 - 120, HEADER, 120, TABS),
+        Rect::new(0, y + 6, WIDTH, 18),
         &status,
         Ink::Tertiary,
         Font::Small,
-        Align::Right,
+        Align::Center,
     ));
-    l.items.push(Item::Rule {
-        r: Rect::new(0, HEADER + TABS, WIDTH, 1),
-    });
-    let mut y = HEADER + TABS + 1 + PAD;
-    y = match input.tab {
-        Tab::Usage => usage(&mut l, input.groups, y, input.ui.bars),
-        Tab::Settings => settings(&mut l, input.ui, y),
-    };
-    l.h = y + PAD;
+    l.h = y + 6 + 18 + 8;
     l
 }
 
-fn usage(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i32 {
-    let cw = WIDTH - 2 * PAD;
+/// The header (title and buttons) and the tabs; returns where the content starts.
+fn chrome(l: &mut Layout, input: &Input) -> i32 {
+    let st = input.ui.style;
+    let pad = side(st);
+    let header = match st {
+        PanelStyle::Slate => 48,
+        PanelStyle::Rings => 50,
+        PanelStyle::Dots => 54,
+        PanelStyle::Terminal => 44,
+    };
+    match st {
+        PanelStyle::Dots => l.items.push(Item::DotText {
+            r: Rect::new(pad, (header - 16) / 2, dot_text_w("HEADROOM", 16), 16),
+            text: "HEADROOM".into(),
+            ink: Ink::Primary,
+            align: Align::Left,
+        }),
+        PanelStyle::Terminal => {
+            l.items.push(text(
+                Rect::new(pad, 0, 12, header),
+                "$",
+                Ink::Level(Level::Ok),
+                Font::Title,
+                Align::Left,
+            ));
+            l.items.push(text(
+                Rect::new(pad + 14, 0, 120, header),
+                "headroom",
+                Ink::Primary,
+                Font::Title,
+                Align::Left,
+            ));
+        }
+        PanelStyle::Slate | PanelStyle::Rings => l.items.push(text(
+            Rect::new(16, 0, 150, header),
+            "Headroom",
+            Ink::Primary,
+            Font::Title,
+            Align::Left,
+        )),
+    }
+    let (bw, bh, gap) = match st {
+        PanelStyle::Slate => (28, 28, 2),
+        PanelStyle::Rings => (28, 28, 6),
+        PanelStyle::Dots => (30, 30, 6),
+        PanelStyle::Terminal => (28, 22, 6),
+    };
+    let pin = if input.ui.pinned { GLYPH_PINNED } else { GLYPH_PIN };
+    let buttons = [
+        (pin, input.ui.pinned, Hit::Pin),
+        (GLYPH_REFRESH, input.reading, Hit::Refresh),
+        (GLYPH_CLOSE, false, Hit::Close),
+    ];
+    let right = WIDTH - if st == PanelStyle::Slate { 10 } else { pad };
+    let mut bx = right - 3 * bw - 2 * gap;
+    l.drag = Rect::new(0, 0, bx - 4, header);
+    for (glyph, on, hit) in buttons {
+        let r = Rect::new(bx, (header - bh) / 2, bw, bh);
+        l.items.push(Item::Button { r, glyph, on, hit });
+        l.hits.push((r, hit));
+        bx += bw + gap;
+    }
+    let tabs = [("사용량", Tab::Usage), ("설정", Tab::Settings)];
+    match st {
+        PanelStyle::Slate | PanelStyle::Rings => {
+            let track = Rect::new(12, header, WIDTH - 24, if st == PanelStyle::Slate { 32 } else { 30 });
+            l.items.push(Item::Panel {
+                r: track,
+                surface: Surface::Track,
+            });
+            let tw = (track.w - 6) / 2;
+            for (i, (name, tab)) in tabs.into_iter().enumerate() {
+                let r = Rect::new(track.x + 3 + i as i32 * tw, track.y + 3, tw, track.h - 6);
+                push_tab(l, r, name, input.tab == tab, tab);
+            }
+            track.bottom() + 12
+        }
+        PanelStyle::Dots => {
+            let mut x = pad;
+            for (name, tab) in tabs {
+                let active = input.tab == tab;
+                let w = 12 + mono_w(name);
+                if active {
+                    l.items.push(Item::Dot {
+                        r: Rect::new(x, header + 9, 6, 6),
+                        ink: Ink::Accent,
+                    });
+                }
+                let r = Rect::new(x + 12, header, w - 12, 24);
+                l.items.push(Item::Tab {
+                    r,
+                    text: name.into(),
+                    active,
+                    hit: Hit::Tab(tab),
+                });
+                l.hits.push((Rect::new(x, header, w, 24), Hit::Tab(tab)));
+                x += w + 18;
+            }
+            header + 24 + 6
+        }
+        PanelStyle::Terminal => {
+            let mut x = pad;
+            for (name, tab) in tabs {
+                let active = input.tab == tab;
+                let label = if active { format!("[{name}]") } else { name.to_owned() };
+                let r = Rect::new(x, header, mono_w(&label) + 2, 26);
+                push_tab(l, r, &label, active, tab);
+                x += r.w + 14;
+            }
+            header + 26 + 10
+        }
+    }
+}
+
+fn push_tab(l: &mut Layout, r: Rect, name: &str, active: bool, tab: Tab) {
+    l.items.push(Item::Tab {
+        r,
+        text: name.into(),
+        active,
+        hit: Hit::Tab(tab),
+    });
+    l.hits.push((r, Hit::Tab(tab)));
+}
+
+fn nothing_yet(l: &mut Layout, pad: i32, y: i32) -> i32 {
+    l.items.push(Item::Wrapped {
+        r: Rect::new(pad + 4, y, WIDTH - 2 * pad - 8, 20),
+        text: "아직 읽은 값이 없습니다".into(),
+    });
+    y + 20
+}
+
+/// Slate: a card per tool with its logo, then its windows two to a line: label and percent, a bar, the reset time
+/// and the time left.
+fn slate(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i32 {
+    const LINE: i32 = 56;
     if groups.is_empty() {
-        l.items.push(Item::Wrapped {
-            r: Rect::new(PAD + 4, y, cw - 8, 20),
-            text: "아직 읽은 값이 없습니다".into(),
-        });
-        return y + 20;
+        return nothing_yet(l, 12, y);
     }
     for (i, g) in groups.iter().enumerate() {
         if i > 0 {
-            y += 10;
+            y += 8;
         }
+        let lines = g.rows.len().div_ceil(2) as i32;
         let body = if g.rows.is_empty() {
-            36
+            34
         } else {
-            g.rows.len().div_ceil(2) as i32 * (TILE_H + 8) - 8
+            lines * LINE + (lines - 1) * 10
         };
-        let card = Rect::new(PAD, y, cw, 48 + body + 12);
+        let card = Rect::new(12, y, WIDTH - 24, 12 + 18 + 12 + body + 14);
         l.items.push(Item::Panel {
             r: card,
             surface: Surface::Card,
         });
-        let (x0, y0) = (card.x + 12, card.y + 12);
-        l.items.push(Item::Mark {
-            r: Rect::new(x0, y0 + 1, 24, 24),
+        let (x0, y0, iw) = (card.x + 14, card.y + 12, card.w - 28);
+        l.items.push(Item::Logo {
+            r: Rect::new(x0, y0, 18, 18),
             vendor: g.vendor,
+            mono: false,
         });
         l.items.push(text(
-            Rect::new(x0 + 34, y0 - 2, cw - 130, 17),
+            Rect::new(x0 + 26, y0 - 1, iw - 26 - 90, 20),
             &g.title,
             Ink::Primary,
             Font::Heading,
             Align::Left,
         ));
-        let sub = if g.age.is_empty() {
-            "값 없음".to_owned()
-        } else {
-            format!("{} 읽음", g.age)
-        };
         l.items.push(text(
-            Rect::new(x0 + 34, y0 + 15, cw - 130, 14),
-            &sub,
+            Rect::new(x0 + iw - 90, y0 - 1, 90, 20),
+            &g.age,
             Ink::Tertiary,
             Font::Small,
-            Align::Left,
+            Align::Right,
         ));
-        if !g.rows.is_empty() {
-            let (pill, ink) = if g.live {
-                ("실시간", Ink::Level(Level::Ok))
-            } else {
-                ("오래됨", Ink::Tertiary)
-            };
-            l.items.push(Item::Pill {
-                r: Rect::new(card.right() - 12 - 48, y0 + 4, 48, 18),
-                text: pill.into(),
-                ink,
-            });
-        }
-        let top = card.y + 48;
+        let top = y0 + 18 + 12;
         if g.rows.is_empty() {
             l.items.push(Item::Wrapped {
-                r: Rect::new(x0, top, cw - 24, 36),
+                r: Rect::new(x0, top, iw, 34),
                 text: g.note.clone().unwrap_or_default(),
             });
         }
-        let tw = (cw - 24 - 8) / 2;
+        let cw = (iw - 16) / 2;
         for (j, row) in g.rows.iter().enumerate() {
-            let tile = Rect::new(
-                x0 + (j as i32 % 2) * (tw + 8),
-                top + (j as i32 / 2) * (TILE_H + 8),
-                tw,
-                TILE_H,
-            );
-            tile_items(l, tile, row, bars);
+            let cx = x0 + (j as i32 % 2) * (cw + 16);
+            let cy = top + (j as i32 / 2) * (LINE + 10);
+            l.items.push(text(
+                Rect::new(cx, cy, 60, 24),
+                row.label,
+                Ink::Secondary,
+                Font::Small,
+                Align::Left,
+            ));
+            l.items.push(text(
+                Rect::new(cx + 60, cy, cw - 60, 24),
+                &pct(row),
+                Ink::Primary,
+                Font::Hero,
+                Align::Right,
+            ));
+            l.items.push(Item::Bar {
+                r: Rect::new(cx, cy + 30, cw, 6),
+                used: row.used,
+                level: row.level,
+                style: bars,
+            });
+            l.items.push(text(
+                Rect::new(cx, cy + 42, cw - 46, 14),
+                &row.note,
+                Ink::Tertiary,
+                Font::Small,
+                Align::Left,
+            ));
+            l.items.push(text(
+                Rect::new(cx + cw - 46, cy + 42, 46, 14),
+                &row.countdown,
+                Ink::Secondary,
+                Font::Small,
+                Align::Right,
+            ));
         }
         y = card.bottom();
     }
     y
 }
 
-fn tile_items(l: &mut Layout, t: Rect, row: &PanelRow, bars: BarStyle) {
+/// Rings: a tile per tool, three to a line, with the 5-hour ring outside and the weekly one inside around its logo;
+/// then a list with the time left of each window.
+fn rings(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
+    const TILE_H: i32 = 136;
+    const RING: i32 = 76;
+    if groups.is_empty() {
+        return nothing_yet(l, 12, y);
+    }
+    let cols = groups.len().clamp(1, 3) as i32;
+    let tw = (WIDTH - 24 - (cols - 1) * 8) / cols;
+    for (i, g) in groups.iter().enumerate() {
+        let (col, line) = (i as i32 % cols, i as i32 / cols);
+        let t = Rect::new(12 + col * (tw + 8), y + line * (TILE_H + 8), tw, TILE_H);
+        l.items.push(Item::Panel {
+            r: t,
+            surface: Surface::Tile,
+        });
+        let ring = Rect::new(t.x + (t.w - RING) / 2, t.y + 14, RING, RING);
+        let (five, week) = (find(g, "5시간"), find(g, "주간"));
+        l.items.push(Item::Ring {
+            r: ring,
+            stroke: 7,
+            outer: five.and_then(|r| r.used),
+            outer_level: five.map_or(Level::Unknown, |r| r.level),
+            inner: week.and_then(|r| r.used),
+            inner_level: week.map_or(Level::Unknown, |r| r.level),
+        });
+        l.items.push(Item::Logo {
+            r: Rect::new(ring.x + 28, ring.y + 28, 20, 20),
+            vendor: g.vendor,
+            mono: false,
+        });
+        l.items.push(text(
+            Rect::new(t.x + 4, t.y + 96, t.w - 8, 18),
+            &g.title,
+            Ink::Primary,
+            Font::Heading,
+            Align::Center,
+        ));
+        let sub = if g.rows.is_empty() {
+            "값 없음".to_owned()
+        } else {
+            [five, week]
+                .iter()
+                .flatten()
+                .map(|r| pct(r))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        l.items.push(text(
+            Rect::new(t.x + 4, t.y + 114, t.w - 8, 16),
+            &sub,
+            Ink::Secondary,
+            Font::Small,
+            Align::Center,
+        ));
+    }
+    let lines = (groups.len() as i32 + cols - 1) / cols;
+    y += lines * (TILE_H + 8) - 8;
+    l.items.push(text(
+        Rect::new(12, y + 6, WIDTH - 24, 18),
+        "바깥 5시간 · 안쪽 주간",
+        Ink::Tertiary,
+        Font::Small,
+        Align::Center,
+    ));
+    y += 30;
+    let card = Rect::new(12, y, WIDTH - 24, groups.len() as i32 * 40 + 4);
     l.items.push(Item::Panel {
-        r: t,
+        r: card,
         surface: Surface::Tile,
     });
-    let iw = t.w - 20;
-    l.items.push(text(
-        Rect::new(t.x + 10, t.y + 8, iw / 2, 14),
-        row.label,
-        Ink::Secondary,
-        Font::Small,
-        Align::Left,
-    ));
-    l.items.push(text(
-        Rect::new(t.x + 10 + iw / 2, t.y + 8, iw - iw / 2, 14),
-        &row.countdown,
-        Ink::Tertiary,
-        Font::Small,
-        Align::Right,
-    ));
-    let pct = row.used.map_or_else(|| "–".to_owned(), |u| format!("{u:.0}%"));
-    l.items.push(text(
-        Rect::new(t.x + 10, t.y + 23, iw, 26),
-        &pct,
-        Ink::Level(row.level),
-        Font::Hero,
-        Align::Left,
-    ));
-    l.items.push(Item::Bar {
-        r: Rect::new(t.x + 10, t.y + 53, iw, 5),
-        used: row.used,
-        level: row.level,
-        style: bars,
-    });
-    l.items.push(text(
-        Rect::new(t.x + 10, t.y + 62, iw, 13),
-        &row.note,
-        Ink::Tertiary,
-        Font::Small,
-        Align::Left,
-    ));
+    for (k, g) in groups.iter().enumerate() {
+        let ry = card.y + 2 + k as i32 * 40;
+        if k > 0 {
+            l.items.push(Item::Rule {
+                r: Rect::new(card.x + 12, ry, card.w - 24, 1),
+            });
+        }
+        l.items.push(Item::Logo {
+            r: Rect::new(card.x + 12, ry + 13, 14, 14),
+            vendor: g.vendor,
+            mono: false,
+        });
+        l.items.push(text(
+            Rect::new(card.x + 34, ry, 74, 40),
+            &g.title,
+            Ink::Primary,
+            Font::Body,
+            Align::Left,
+        ));
+        let (x0, x1) = (card.x + 112, card.right() - 12);
+        if g.rows.is_empty() {
+            l.items.push(text(
+                Rect::new(x0, ry, x1 - x0, 40),
+                g.note.as_deref().unwrap_or("값 없음"),
+                Ink::Tertiary,
+                Font::Small,
+                Align::Left,
+            ));
+            continue;
+        }
+        let n = g.rows.len() as i32;
+        let cw = (x1 - x0) / n;
+        for (j, row) in g.rows.iter().enumerate() {
+            l.items.push(text(
+                Rect::new(x0 + j as i32 * cw, ry, cw, 40),
+                &format!("{} {}", row.label, left_or_note(row)),
+                Ink::Secondary,
+                Font::Small,
+                if j as i32 == n - 1 && n > 1 {
+                    Align::Right
+                } else {
+                    Align::Left
+                },
+            ));
+        }
+    }
+    card.bottom()
 }
 
-fn settings(l: &mut Layout, ui: &UiConfig, mut y: i32) -> i32 {
-    let cw = WIDTH - 2 * PAD;
-    let rows = 5;
-    let card = Rect::new(PAD, y, cw, rows * 52 + 8);
+/// Dots: sections split by hairlines; per window a dot-matrix number, a row of ten dots, and the time left.
+fn dots(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
+    const PAD: i32 = 18;
+    const NUM_H: i32 = 28;
+    const LINE: i32 = 64;
+    if groups.is_empty() {
+        return nothing_yet(l, PAD, y);
+    }
+    let iw = WIDTH - 2 * PAD;
+    for g in groups {
+        y += 6;
+        l.items.push(Item::Rule {
+            r: Rect::new(PAD, y, iw, 1),
+        });
+        y += 14;
+        l.items.push(Item::Logo {
+            r: Rect::new(PAD, y + 2, 15, 15),
+            vendor: g.vendor,
+            mono: true,
+        });
+        l.items.push(text(
+            Rect::new(PAD + 23, y, iw - 23 - 90, 19),
+            &g.title.to_uppercase(),
+            Ink::Primary,
+            Font::Body,
+            Align::Left,
+        ));
+        l.items.push(text(
+            Rect::new(PAD + iw - 90, y, 90, 19),
+            &g.age,
+            Ink::Tertiary,
+            Font::Small,
+            Align::Right,
+        ));
+        y += 19 + 10;
+        if g.rows.is_empty() {
+            l.items.push(Item::Wrapped {
+                r: Rect::new(PAD, y, iw, 30),
+                text: g.note.clone().unwrap_or_default(),
+            });
+            y += 30;
+            continue;
+        }
+        let cw = (iw - 16) / 2;
+        for (j, row) in g.rows.iter().enumerate() {
+            let cx = PAD + (j as i32 % 2) * (cw + 16);
+            let cy = y + (j as i32 / 2) * (LINE + 10);
+            let num = row.used.map(|u| format!("{u:.0}")).unwrap_or_default();
+            let nw = dot_text_w(&num, NUM_H);
+            l.items.push(Item::DotText {
+                r: Rect::new(cx, cy, nw, NUM_H),
+                text: num,
+                ink: Ink::Level(row.level),
+                align: Align::Left,
+            });
+            if row.used.is_some() {
+                l.items.push(Item::DotText {
+                    r: Rect::new(cx + nw + 5, cy + NUM_H - 14, dot_text_w("%", 14), 14),
+                    text: "%".into(),
+                    ink: Ink::Level(row.level),
+                    align: Align::Left,
+                });
+            }
+            l.items.push(Item::DotBar {
+                r: Rect::new(cx, cy + 36, 106, 7),
+                used: row.used,
+                level: row.level,
+                count: 10,
+            });
+            l.items.push(text(
+                Rect::new(cx, cy + 48, cw, 16),
+                &format!("{}  {}", row.label, left_or_note(row)),
+                Ink::Tertiary,
+                Font::Small,
+                Align::Left,
+            ));
+        }
+        let lines = g.rows.len().div_ceil(2) as i32;
+        y += lines * LINE + (lines - 1) * 10;
+    }
+    y + 4
+}
+
+/// Terminal: a frame per tool with its name in the top edge; per window a line of label, block bar, percent and the
+/// reset time with the time left.
+fn terminal(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
+    const PAD: i32 = 14;
+    const ROW: i32 = 22;
+    if groups.is_empty() {
+        return nothing_yet(l, PAD, y);
+    }
+    for (i, g) in groups.iter().enumerate() {
+        y += if i == 0 { 9 } else { 18 };
+        let n = g.rows.len().max(1) as i32;
+        let frame = Rect::new(PAD, y, WIDTH - 2 * PAD, 12 + n * ROW + 8);
+        let (tw, aw) = (mono_w(&g.title), mono_w(&g.age));
+        let legend = 6 + 13 + 6 + tw + if aw > 0 { 8 + aw } else { 0 } + 6;
+        l.items.push(Item::OutlineBox {
+            r: frame,
+            gap_x: frame.x + 10,
+            gap_w: legend.min(frame.w - 20),
+        });
+        let lx = frame.x + 16;
+        l.items.push(Item::Logo {
+            r: Rect::new(lx, y - 6, 13, 13),
+            vendor: g.vendor,
+            mono: false,
+        });
+        l.items.push(text(
+            Rect::new(lx + 19, y - 9, tw.min(frame.w - 60), 18),
+            &g.title,
+            Ink::Primary,
+            Font::Body,
+            Align::Left,
+        ));
+        if aw > 0 {
+            l.items.push(text(
+                Rect::new(lx + 19 + tw + 8, y - 9, aw, 18),
+                &g.age,
+                Ink::Tertiary,
+                Font::Body,
+                Align::Left,
+            ));
+        }
+        if g.rows.is_empty() {
+            l.items.push(text(
+                Rect::new(frame.x + 12, y + 12, frame.w - 24, ROW),
+                g.note.as_deref().unwrap_or("값 없음"),
+                Ink::Tertiary,
+                Font::Body,
+                Align::Left,
+            ));
+        }
+        for (k, row) in g.rows.iter().enumerate() {
+            let ry = y + 12 + k as i32 * ROW;
+            let x = frame.x + 12;
+            l.items.push(text(
+                Rect::new(x, ry, 44, ROW),
+                row.label,
+                Ink::Tertiary,
+                Font::Body,
+                Align::Left,
+            ));
+            l.items.push(Item::BlockBar {
+                r: Rect::new(x + 46, ry + 5, 79, 12),
+                used: row.used,
+                level: row.level,
+            });
+            l.items.push(text(
+                Rect::new(x + 129, ry, 40, ROW),
+                &pct(row),
+                Ink::Level(row.level),
+                Font::Body,
+                Align::Right,
+            ));
+            // "20:50 · 2h 41m"; a date-and-time reset keeps only the date: "12/13 · 4d 13h"
+            let reset = match (row.note.strip_suffix(" 초기화"), row.countdown.is_empty()) {
+                (Some(at), false) => {
+                    let at = if at.contains('/') {
+                        at.split(' ').next().unwrap_or(at)
+                    } else {
+                        at
+                    };
+                    format!("{at} · {}", row.countdown)
+                }
+                _ => left_or_note(row).to_owned(),
+            };
+            l.items.push(text(
+                Rect::new(x + 175, ry, frame.right() - 12 - (x + 175), ROW),
+                &reset,
+                Ink::Primary,
+                Font::Body,
+                Align::Right,
+            ));
+        }
+        y = frame.bottom();
+    }
+    y + 2
+}
+
+fn settings(l: &mut Layout, ui: &UiConfig, y: i32) -> i32 {
+    const ROW: i32 = 52;
+    let pad = side(ui.style);
+    let cw = WIDTH - 2 * pad;
+    let slate = ui.style == PanelStyle::Slate;
+    let rows = if slate { 6 } else { 5 };
+    let card = Rect::new(pad, y, cw, rows * ROW + 8);
     l.items.push(Item::Panel {
         r: card,
         surface: Surface::Card,
     });
     let (x0, w) = (card.x + 14, cw - 28);
-    y = card.y + 4;
+    let mut y = card.y + 4;
     // 창 고정
     l.items.push(text(
         Rect::new(x0, y + 9, w - 60, 17),
@@ -429,135 +910,83 @@ fn settings(l: &mut Layout, ui: &UiConfig, mut y: i32) -> i32 {
         Font::Small,
         Align::Left,
     ));
-    let sw = Rect::new(x0 + w - 38, y + 16, 38, 20);
     l.items.push(Item::Switch {
-        r: sw,
+        r: Rect::new(x0 + w - 38, y + 16, 38, 20),
         on: ui.pinned,
         hit: Hit::Pinned,
     });
-    l.hits.push((Rect::new(card.x, y, cw, 52), Hit::Pinned));
-    y += 52;
-    l.items.push(Item::Rule {
-        r: Rect::new(x0, y, w, 1),
-    });
-    let theme = [
-        ("시스템", Hit::Theme(ThemeChoice::System)),
-        ("다크", Hit::Theme(ThemeChoice::Dark)),
-        ("라이트", Hit::Theme(ThemeChoice::Light)),
-    ];
-    let selected = theme.iter().position(|(_, h)| *h == Hit::Theme(ui.theme)).unwrap_or(0);
-    choice_row(l, x0, y, w, "테마", &theme, selected);
-    y += 52;
-    l.items.push(Item::Rule {
-        r: Rect::new(x0, y, w, 1),
-    });
-    let bars = [
-        ("칸", Hit::Bars(BarStyle::Segments)),
-        ("선", Hit::Bars(BarStyle::Solid)),
-    ];
-    let selected = bars.iter().position(|(_, h)| *h == Hit::Bars(ui.bars)).unwrap_or(0);
-    choice_row(l, x0, y, w, "막대 모양", &bars, selected);
-    y += 52;
-    l.items.push(Item::Rule {
-        r: Rect::new(x0, y, w, 1),
-    });
-    let place = [
-        ("위", Hit::Widget(WidgetMode::Floating)),
-        ("안", Hit::Widget(WidgetMode::Taskbar)),
-        ("끔", Hit::Widget(WidgetMode::Off)),
-    ];
-    let selected = place
-        .iter()
-        .position(|(_, h)| *h == Hit::Widget(ui.widget))
-        .unwrap_or(0);
-    choice_row(l, x0, y, w, "위젯 위치", &place, selected);
-    y += 52;
-    l.items.push(Item::Rule {
-        r: Rect::new(x0, y, w, 1),
-    });
-    let detail = [("자세히", Hit::Compact(false)), ("간단히", Hit::Compact(true))];
-    choice_row(l, x0, y, w, "위젯 내용", &detail, usize::from(ui.compact));
+    l.hits.push((Rect::new(card.x, y, cw, ROW), Hit::Pinned));
+    y += ROW;
+    let mut row = |l: &mut Layout, label: &str, options: &[(&str, Hit)], now: Hit| {
+        l.items.push(Item::Rule {
+            r: Rect::new(x0, y, w, 1),
+        });
+        let selected = options.iter().position(|(_, h)| *h == now).unwrap_or(0);
+        choice_row(l, x0, y, w, label, options, selected);
+        y += ROW;
+    };
+    row(
+        l,
+        "스타일",
+        &[
+            ("슬레이트", Hit::Style(PanelStyle::Slate)),
+            ("링", Hit::Style(PanelStyle::Rings)),
+            ("도트", Hit::Style(PanelStyle::Dots)),
+            ("터미널", Hit::Style(PanelStyle::Terminal)),
+        ],
+        Hit::Style(ui.style),
+    );
+    row(
+        l,
+        "모드",
+        &[
+            ("시스템", Hit::Theme(ThemeChoice::System)),
+            ("다크", Hit::Theme(ThemeChoice::Dark)),
+            ("라이트", Hit::Theme(ThemeChoice::Light)),
+        ],
+        Hit::Theme(ui.theme),
+    );
+    // only slate draws bars; the other styles have their own rings, dots and blocks
+    if slate {
+        row(
+            l,
+            "막대 모양",
+            &[
+                ("칸", Hit::Bars(BarStyle::Segments)),
+                ("선", Hit::Bars(BarStyle::Solid)),
+            ],
+            Hit::Bars(ui.bars),
+        );
+    }
+    row(
+        l,
+        "위젯 위치",
+        &[
+            ("위", Hit::Widget(WidgetMode::Floating)),
+            ("안", Hit::Widget(WidgetMode::Taskbar)),
+            ("끔", Hit::Widget(WidgetMode::Off)),
+        ],
+        Hit::Widget(ui.widget),
+    );
+    row(
+        l,
+        "위젯 내용",
+        &[("자세히", Hit::Compact(false)), ("간단히", Hit::Compact(true))],
+        Hit::Compact(ui.compact),
+    );
     card.bottom()
 }
 
-/// Taskbar widget height in 96-DPI pixels for a taskbar `taskbar_h` tall (40 normal, 30 with small buttons).
-pub fn widget_height(taskbar_h: i32) -> i32 {
-    (taskbar_h - 4).clamp(24, 40)
-}
-
-/// The taskbar widget: per tool a mark, then the 5-hour row over the weekly row, each with percent, bar and (unless
-/// `compact`) time left. agy's non-Gemini groups stay in the panel only, to keep the taskbar short.
-pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyle) -> Layout {
-    let mut l = Layout {
-        w: 0,
-        h,
-        items: Vec::new(),
-        hits: Vec::new(),
-        drag: Rect::default(),
-    };
-    let row_h = (h - 2) / 2;
-    let mut x = 6;
-    let cells: Vec<&PanelGroup> = groups
-        .iter()
-        .filter(|g| !g.rows.is_empty() && !g.title.starts_with("agy:"))
-        .collect();
-    for (i, g) in cells.iter().enumerate() {
-        if i > 0 {
-            l.items.push(Item::Rule {
-                r: Rect::new(x + 6, (h - 20) / 2, 1, 20),
-            });
-            x += 13;
-        }
-        l.items.push(Item::Mark {
-            r: Rect::new(x, (h - 16) / 2, 16, 16),
-            vendor: g.vendor,
-        });
-        x += 22;
-        for row in g.rows.iter().take(2) {
-            // the 5-hour row on top, the weekly one below, even when only one of them was reported
-            let slot = if row.label == "5시간" { 0 } else { 1 };
-            let y = 1 + slot * row_h;
-            let pct = row.used.map_or_else(|| "–".to_owned(), |u| format!("{u:.0}%"));
-            l.items.push(text(
-                Rect::new(x, y, 28, row_h),
-                &pct,
-                Ink::Level(row.level),
-                Font::Number,
-                Align::Right,
-            ));
-            l.items.push(Item::Bar {
-                r: Rect::new(x + 32, y + (row_h - 6) / 2, 40, 6),
-                used: row.used,
-                level: row.level,
-                style: bars,
-            });
-            if !compact {
-                l.items.push(text(
-                    Rect::new(x + 77, y, 42, row_h),
-                    &row.countdown,
-                    Ink::Secondary,
-                    Font::Tiny,
-                    Align::Left,
-                ));
-            }
-        }
-        x += if compact { 72 } else { 119 };
-    }
-    // nothing to show: no window at all, not an empty stub
-    l.w = if cells.is_empty() { 0 } else { x + 4 };
-    l.hits.push((Rect::new(0, 0, l.w, h), Hit::Pin));
-    l
-}
-
 fn choice_row(l: &mut Layout, x0: i32, y: i32, w: i32, label: &str, options: &[(&str, Hit)], selected: usize) {
+    let ow = if options.len() > 3 { 52 } else { 56 };
+    let cw = ow * options.len() as i32;
     l.items.push(text(
-        Rect::new(x0, y + 17, 100, 18),
+        Rect::new(x0, y + 17, w - cw - 4, 18),
         label,
         Ink::Primary,
         Font::Body,
         Align::Left,
     ));
-    let cw = 56 * options.len() as i32;
     let r = Rect::new(x0 + w - cw, y + 12, cw, 28);
     l.items.push(Item::Choice {
         r,
@@ -565,8 +994,184 @@ fn choice_row(l: &mut Layout, x0: i32, y: i32, w: i32, label: &str, options: &[(
         selected,
     });
     for (i, (_, hit)) in options.iter().enumerate() {
-        l.hits.push((Rect::new(r.x + 56 * i as i32, r.y, 56, r.h), *hit));
+        l.hits.push((Rect::new(r.x + ow * i as i32, r.y, ow, r.h), *hit));
     }
+}
+
+/// Taskbar widget height in 96-DPI pixels for a taskbar `taskbar_h` tall (40 normal, 30 with small buttons).
+pub fn widget_height(taskbar_h: i32) -> i32 {
+    (taskbar_h - 4).clamp(24, 40)
+}
+
+/// The taskbar strip, `h` tall: per tool its logo and the 5-hour and weekly windows in the style's own way, plus
+/// (unless `compact`) the 5-hour time left. agy's non-Gemini groups stay in the panel only, to keep the strip short.
+pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyle, style: PanelStyle) -> Layout {
+    let mut l = Layout::new(0, h);
+    let cells: Vec<&PanelGroup> = groups
+        .iter()
+        .filter(|g| !g.rows.is_empty() && !g.title.starts_with("agy:"))
+        .collect();
+    let gap = if cells.len() > 3 { 8 } else { 14 };
+    let mut x = 10;
+    for g in &cells {
+        let (five, week) = (find(g, "5시간"), find(g, "주간"));
+        let left = five.map(|r| r.countdown.clone()).unwrap_or_default();
+        let mid = h / 2;
+        match style {
+            PanelStyle::Slate => {
+                l.items.push(Item::Logo {
+                    r: Rect::new(x, (h - 16) / 2, 16, 16),
+                    vendor: g.vendor,
+                    mono: false,
+                });
+                x += 22;
+                l.items.push(text(
+                    Rect::new(x, 0, 36, h),
+                    &five.map(pct).unwrap_or_default(),
+                    Ink::Primary,
+                    Font::Number,
+                    Align::Right,
+                ));
+                x += 42;
+                let bh = if h <= 28 { 2 } else { 3 };
+                for (row, by) in [(five, mid - bh - 1), (week, mid + 1)] {
+                    l.items.push(Item::Bar {
+                        r: Rect::new(x, by, 40, bh),
+                        used: row.and_then(|r| r.used),
+                        level: row.map_or(Level::Unknown, |r| r.level),
+                        style: bars,
+                    });
+                }
+                x += 40;
+                if !compact {
+                    l.items.push(text(
+                        Rect::new(x + 7, 0, 40, h),
+                        &left,
+                        Ink::Secondary,
+                        Font::Tiny,
+                        Align::Left,
+                    ));
+                    x += 47;
+                }
+            }
+            PanelStyle::Rings => {
+                let d = (h - 8).clamp(20, 30);
+                let r = Rect::new(x, (h - d) / 2, d, d);
+                l.items.push(Item::Ring {
+                    r,
+                    stroke: (d / 10).max(2),
+                    outer: five.and_then(|r| r.used),
+                    outer_level: five.map_or(Level::Unknown, |r| r.level),
+                    inner: week.and_then(|r| r.used),
+                    inner_level: week.map_or(Level::Unknown, |r| r.level),
+                });
+                if d >= 26 {
+                    let s = d / 3;
+                    l.items.push(Item::Logo {
+                        r: Rect::new(x + (d - s) / 2, r.y + (d - s) / 2, s, s),
+                        vendor: g.vendor,
+                        mono: false,
+                    });
+                }
+                x += d;
+                if !compact {
+                    let th = (h / 2 - 2).min(14);
+                    l.items.push(text(
+                        Rect::new(x + 6, mid - th, 34, th),
+                        &five.map(pct).unwrap_or_default(),
+                        Ink::Primary,
+                        Font::Number,
+                        Align::Left,
+                    ));
+                    l.items.push(text(
+                        Rect::new(x + 6, mid, 34, th),
+                        &week.map(pct).unwrap_or_default(),
+                        Ink::Secondary,
+                        Font::Tiny,
+                        Align::Left,
+                    ));
+                    x += 40;
+                }
+            }
+            PanelStyle::Dots => {
+                l.items.push(Item::Logo {
+                    r: Rect::new(x, (h - 14) / 2, 14, 14),
+                    vendor: g.vendor,
+                    mono: true,
+                });
+                x += 20;
+                let nh = (h - 18).clamp(12, 20) / 7 * 7;
+                let box_w = dot_text_w("100", nh);
+                l.items.push(Item::DotText {
+                    r: Rect::new(x, (h - nh) / 2, box_w, nh),
+                    text: five.and_then(|r| r.used).map(|u| format!("{u:.0}")).unwrap_or_default(),
+                    ink: Ink::Level(five.map_or(Level::Unknown, |r| r.level)),
+                    align: Align::Right,
+                });
+                x += box_w + 7;
+                let ds = if h <= 26 { 2 } else { 3 };
+                for (row, by) in [(five, mid - ds - 1), (week, mid + 1)] {
+                    l.items.push(Item::DotBar {
+                        r: Rect::new(x, by, 10 * ds + 9 * 2, ds),
+                        used: row.and_then(|r| r.used),
+                        level: row.map_or(Level::Unknown, |r| r.level),
+                        count: 10,
+                    });
+                }
+                x += 10 * ds + 18;
+                if !compact {
+                    l.items.push(text(
+                        Rect::new(x + 7, 0, 40, h),
+                        &left,
+                        Ink::Secondary,
+                        Font::Tiny,
+                        Align::Left,
+                    ));
+                    x += 47;
+                }
+            }
+            PanelStyle::Terminal => {
+                l.items.push(Item::Logo {
+                    r: Rect::new(x, (h - 14) / 2, 14, 14),
+                    vendor: g.vendor,
+                    mono: false,
+                });
+                x += 20;
+                let rh = (h - 2) / 2;
+                for (slot, row) in [five, week].into_iter().enumerate() {
+                    let Some(row) = row else { continue };
+                    let y = 1 + slot as i32 * rh;
+                    l.items.push(text(
+                        Rect::new(x, y, 28, rh),
+                        &pct(row),
+                        Ink::Level(row.level),
+                        Font::Number,
+                        Align::Right,
+                    ));
+                    l.items.push(Item::BlockBar {
+                        r: Rect::new(x + 32, y + (rh - 7) / 2, 49, 7),
+                        used: row.used,
+                        level: row.level,
+                    });
+                    if !compact {
+                        l.items.push(text(
+                            Rect::new(x + 86, y, 40, rh),
+                            &row.countdown,
+                            Ink::Secondary,
+                            Font::Tiny,
+                            Align::Left,
+                        ));
+                    }
+                }
+                x += if compact { 81 } else { 126 };
+            }
+        }
+        x += gap;
+    }
+    // nothing to show: no window at all, not an empty stub
+    l.w = if cells.is_empty() { 0 } else { x - gap + 10 };
+    l.hits.push((Rect::new(0, 0, l.w, h), Hit::Pin));
+    l
 }
 
 fn text(r: Rect, text: &str, ink: Ink, font: Font, align: Align) -> Item {
@@ -619,21 +1224,41 @@ pub fn clamp_into(pos: (i32, i32), size: (i32, i32), work: Rect, gap: i32) -> (i
 mod tests {
     use super::*;
 
+    const STYLES: [PanelStyle; 4] = [
+        PanelStyle::Slate,
+        PanelStyle::Rings,
+        PanelStyle::Dots,
+        PanelStyle::Terminal,
+    ];
+
+    fn row(label: &'static str, used: f64, note: &str, countdown: &str) -> PanelRow {
+        PanelRow {
+            label,
+            used: Some(used),
+            level: if used >= 85.0 {
+                Level::Danger
+            } else if used >= 60.0 {
+                Level::Warn
+            } else {
+                Level::Ok
+            },
+            note: note.into(),
+            countdown: countdown.into(),
+        }
+    }
+
     fn group(title: &str, rows: usize) -> PanelGroup {
+        let all = [
+            row("5시간", 78.0, "20:50 초기화", "55m"),
+            row("주간", 49.0, "12/13 04:00 초기화", "5d 8h"),
+            row("월간", 3.0, "01/05 19:04 초기화", "28d 23h"),
+        ];
         PanelGroup {
             vendor: Vendor::Claude,
             title: title.into(),
             live: true,
             age: "방금".into(),
-            rows: (0..rows)
-                .map(|i| PanelRow {
-                    label: if i == 0 { "5시간" } else { "주간" },
-                    used: Some(44.0),
-                    level: Level::Ok,
-                    note: "17:48 초기화".into(),
-                    countdown: "2h 41m".into(),
-                })
-                .collect(),
+            rows: all.into_iter().take(rows).collect(),
             note: None,
         }
     }
@@ -648,121 +1273,216 @@ mod tests {
         }
     }
 
-    fn rect_of(item: &Item) -> Rect {
-        match item {
-            Item::Panel { r, .. }
-            | Item::Text { r, .. }
-            | Item::Wrapped { r, .. }
-            | Item::Bar { r, .. }
-            | Item::Mark { r, .. }
-            | Item::Pill { r, .. }
-            | Item::Button { r, .. }
-            | Item::Tab { r, .. }
-            | Item::Choice { r, .. }
-            | Item::Switch { r, .. }
-            | Item::Rule { r } => *r,
+    fn inside(l: &Layout, w: i32) {
+        for item in &l.items {
+            let r = item.rect();
+            // the terminal frame's label sits across its top edge, still inside the panel
+            assert!(
+                r.x >= 0 && r.right() <= w && r.y >= 0 && r.bottom() <= l.h,
+                "{item:?} outside {w}×{}",
+                l.h
+            );
+        }
+    }
+
+    fn mixed(n: usize) -> Vec<PanelGroup> {
+        let mut gs: Vec<PanelGroup> = (0..n).map(|i| group(&format!("Tool {i}"), 1 + i % 3)).collect();
+        if n > 1 {
+            // an account with nothing read yet, and a window that just reset
+            gs[1].rows.clear();
+            gs[1].note = Some("아직 조회 안 함".into());
+        }
+        if let Some(r) = gs.get_mut(0).and_then(|g| g.rows.get_mut(0)) {
+            *r = PanelRow {
+                label: "5시간",
+                used: Some(0.0),
+                level: Level::Ok,
+                note: "초기화됨".into(),
+                countdown: String::new(),
+            };
+        }
+        gs
+    }
+
+    #[test]
+    fn every_style_fits_one_to_six_tools() {
+        for style in STYLES {
+            let ui = UiConfig {
+                style,
+                ..UiConfig::default()
+            };
+            for n in 0..=6 {
+                let gs = mixed(n);
+                let l = layout(&input(&gs, Tab::Usage, &ui));
+                inside(&l, WIDTH);
+                assert!(l.h < 1400, "{style:?} {n}: {}", l.h);
+                assert_eq!(l.hit(WIDTH - side(style) - 6, 24), Some(Hit::Close), "{style:?}");
+                assert!(l.drag.contains(40, 20), "{style:?}");
+                let logos = l.items.iter().filter(|i| matches!(i, Item::Logo { .. })).count();
+                let per_tool = if style == PanelStyle::Rings { 2 } else { 1 };
+                assert_eq!(logos, n * per_tool, "{style:?} {n}");
+                // nothing shows a dash for a reset window
+                for item in &l.items {
+                    if let Item::Text { text, .. } | Item::DotText { text, .. } = item {
+                        assert!(!text.contains('–') && !text.contains("바닥"), "{style:?}: {text}");
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn cards_stack_inside_the_panel() {
-        let ui = UiConfig::default();
-        let one = [group("Claude", 2)];
-        let two = [group("Claude", 2), group("GPT", 2)];
-        let a = layout(&input(&one, Tab::Usage, &ui));
-        let b = layout(&input(&two, Tab::Usage, &ui));
-        assert_eq!(
-            b.h - a.h,
-            10 + 48 + TILE_H + 12,
-            "a card is its header, a row of tiles and padding"
-        );
-        for item in &b.items {
-            let r = rect_of(item);
-            assert!(
-                r.x >= 0 && r.right() <= WIDTH && r.y >= 0 && r.bottom() <= b.h,
-                "{item:?}"
-            );
+    fn a_reset_window_reads_zero_percent() {
+        let gs = mixed(1);
+        for style in STYLES {
+            let ui = UiConfig {
+                style,
+                ..UiConfig::default()
+            };
+            let l = layout(&input(&gs, Tab::Usage, &ui));
+            let zero = l.items.iter().any(|i| match i {
+                Item::Text { text, .. } => text == "0%" || text.starts_with("0% ") || text.contains(" 0%"),
+                Item::DotText { text, .. } => text == "0",
+                _ => false,
+            });
+            assert!(zero, "{style:?}");
         }
-        assert_eq!(b.hit(WIDTH - PAD - 5, 20), Some(Hit::Close));
-        assert_eq!(b.hit(20, HEADER + 10), Some(Hit::Tab(Tab::Usage)));
-        assert_eq!(b.hit(5, 5), None);
-        assert!(b.drag.contains(40, 20) && !b.drag.contains(WIDTH - PAD - 5, 20));
-        // an odd tile count still fits: one weekly-only group
-        let odd = [group("Gemini", 1)];
-        let c = layout(&input(&odd, Tab::Usage, &ui));
-        assert!(c.items.iter().all(|i| rect_of(i).bottom() <= c.h));
+    }
+
+    #[test]
+    fn tiles_and_cards_do_not_overlap() {
+        for style in STYLES {
+            let ui = UiConfig {
+                style,
+                ..UiConfig::default()
+            };
+            let gs = mixed(5);
+            let l = layout(&input(&gs, Tab::Usage, &ui));
+            let boxes: Vec<Rect> = l
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Panel {
+                        r,
+                        surface: Surface::Card | Surface::Tile,
+                    }
+                    | Item::OutlineBox { r, .. } => Some(*r),
+                    _ => None,
+                })
+                .collect();
+            for (i, a) in boxes.iter().enumerate() {
+                for b in &boxes[i + 1..] {
+                    let apart = a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
+                    assert!(apart, "{style:?}: {a:?} {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn settings_show_the_current_choices_and_are_clickable() {
-        let ui = UiConfig {
-            pinned: false,
-            theme: ThemeChoice::Light,
-            ..UiConfig::default()
-        };
-        let l = layout(&input(&[], Tab::Settings, &ui));
-        assert!(l.items.iter().any(|i| matches!(i, Item::Switch { on: false, .. })));
-        assert!(
-            l.items.iter().any(|i| matches!(i, Item::Choice { selected: 2, .. })),
-            "라이트 is the third"
-        );
-        let (r, _) = l
-            .hits
-            .iter()
-            .find(|(_, h)| *h == Hit::Theme(ThemeChoice::Dark))
-            .unwrap();
-        assert_eq!(l.hit(r.x + 3, r.y + 3), Some(Hit::Theme(ThemeChoice::Dark)));
-        assert!(
-            l.items
+        for style in STYLES {
+            let ui = UiConfig {
+                pinned: false,
+                style,
+                theme: ThemeChoice::Light,
+                ..UiConfig::default()
+            };
+            let l = layout(&input(&[], Tab::Settings, &ui));
+            inside(&l, WIDTH);
+            assert!(l.items.iter().any(|i| matches!(i, Item::Switch { on: false, .. })));
+            let choices: Vec<usize> = l
+                .items
                 .iter()
-                .any(|i| matches!(i, Item::Button { glyph, on: false, .. } if *glyph == GLYPH_PIN))
-        );
+                .filter_map(|i| match i {
+                    Item::Choice { selected, .. } => Some(*selected),
+                    _ => None,
+                })
+                .collect();
+            let bars_row = style == PanelStyle::Slate;
+            assert_eq!(choices.len(), if bars_row { 5 } else { 4 }, "막대 모양 only for slate");
+            assert_eq!(choices[0], STYLES.iter().position(|s| *s == style).unwrap());
+            assert_eq!(choices[1], 2, "라이트 is the third");
+            for target in [
+                Hit::Style(PanelStyle::Rings),
+                Hit::Theme(ThemeChoice::Dark),
+                Hit::Compact(true),
+            ] {
+                let (r, _) = l.hits.iter().find(|(_, h)| *h == target).unwrap();
+                assert_eq!(l.hit(r.x + 3, r.y + 3), Some(target));
+            }
+            assert!(
+                l.items
+                    .iter()
+                    .any(|i| matches!(i, Item::Button { glyph, on: false, .. } if *glyph == GLYPH_PIN))
+            );
+        }
     }
 
     #[test]
-    fn widget_has_a_cell_per_tool_and_compact_is_narrower() {
+    fn strips_have_a_cell_per_tool_and_fit_every_taskbar_height() {
         let mut agy_other = group("agy:Claude", 2);
         agy_other.vendor = Vendor::Agy;
         let empty = PanelGroup {
             rows: Vec::new(),
             ..group("GPT", 0)
         };
-        let groups = [group("Claude", 2), agy_other, empty, group("Gemini", 2)];
-        let full = widget_layout(&groups, 36, false, BarStyle::Segments);
-        let small = widget_layout(&groups, 36, true, BarStyle::Segments);
-        let marks = full.items.iter().filter(|i| matches!(i, Item::Mark { .. })).count();
-        assert_eq!(marks, 2, "agy's other groups and empty accounts are left out");
-        assert!(small.w < full.w && full.w < 320, "{} {}", small.w, full.w);
-        for item in &full.items {
-            let r = rect_of(item);
-            assert!(
-                r.x >= 0 && r.right() <= full.w && r.y >= 0 && r.bottom() <= 36,
-                "{item:?}"
-            );
+        let groups = [
+            group("Claude", 2),
+            agy_other,
+            empty,
+            group("Gemini", 2),
+            group("OpenCode", 3),
+        ];
+        for style in STYLES {
+            for h in [24, 30, 36, 40] {
+                let full = widget_layout(&groups, h, false, BarStyle::Segments, style);
+                let small = widget_layout(&groups, h, true, BarStyle::Segments, style);
+                assert!(
+                    small.w < full.w && full.w < 560,
+                    "{style:?} {h}: {} {}",
+                    small.w,
+                    full.w
+                );
+                for l in [&full, &small] {
+                    for item in &l.items {
+                        let r = item.rect();
+                        assert!(
+                            r.x >= 0 && r.right() <= l.w && r.y >= 0 && r.bottom() <= h,
+                            "{style:?} {h}: {item:?}"
+                        );
+                    }
+                }
+                let cells = full
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i, Item::Logo { .. } | Item::Ring { .. }))
+                    .filter(|i| style != PanelStyle::Rings || matches!(i, Item::Ring { .. }))
+                    .count();
+                assert_eq!(
+                    cells, 3,
+                    "{style:?}: agy's other groups and empty accounts are left out"
+                );
+                assert!(
+                    small
+                        .items
+                        .iter()
+                        .all(|i| !matches!(i, Item::Text { font: Font::Tiny, .. }) || style == PanelStyle::Rings),
+                    "{style:?}: compact drops the time left"
+                );
+            }
         }
-        assert!(
-            small
-                .items
-                .iter()
-                .all(|i| !matches!(i, Item::Text { font: Font::Tiny, .. }))
-        );
-        // a weekly-only reading keeps the lower row
-        let mut weekly = group("Claude", 2);
-        weekly.rows.remove(0);
-        let w = widget_layout(&[weekly], 36, false, BarStyle::Segments);
-        let ys: Vec<i32> = w
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Text {
-                    r, font: Font::Number, ..
-                } => Some(r.y),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ys, [1 + (36 - 2) / 2]);
+        assert_eq!(widget_layout(&[], 36, false, BarStyle::Solid, PanelStyle::Slate).w, 0);
         assert_eq!(widget_height(40), 36);
         assert_eq!(widget_height(30), 26);
+    }
+
+    #[test]
+    fn dot_text_width_follows_its_height() {
+        assert_eq!(dot_text_w("", 28), 0);
+        assert_eq!(dot_text_w("7", 28), 20);
+        assert_eq!(dot_text_w("78", 28), 44);
+        assert_eq!(dot_text_w("HEADROOM", 14), 94);
     }
 
     #[test]
