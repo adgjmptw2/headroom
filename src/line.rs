@@ -15,18 +15,19 @@ type Pair<'a> = (Option<&'a Sample>, Option<&'a Sample>);
 
 /// `5h/7d · Claude 60/36% (14:28 바닥) · GPT 14/40% · Gemini 5/27%` — a warning sits next to its own tool.
 pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String, Vec<Sample>>, now_ms: i64) -> String {
-    let parts = parts(cfg, latest, history, now_ms);
+    let parts = parts(cfg, latest, Some(history), now_ms);
     if parts.is_empty() {
         return String::new();
     }
     format!("5h/7d · {}", parts.join(" · "))
 }
 
-/// One `Claude 60/36% (14:28 바닥)` per tool account (also the tray tooltip lines).
+/// One `Claude 60/36% (14:28 바닥)` per tool account. `history` is for the run-out warning; with `None` only the
+/// numbers are shown (the tray tooltip).
 pub fn parts(
     cfg: Option<&Config>,
     latest: &Latest,
-    history: &BTreeMap<String, Vec<Sample>>,
+    history: Option<&BTreeMap<String, Vec<Sample>>>,
     now_ms: i64,
 ) -> Vec<String> {
     // (vendor, account, group) → (5h, weekly)
@@ -54,13 +55,7 @@ pub fn parts(
     };
     let mut parts = Vec::new();
     for ((vendor, account, group), (five, week)) in &rows {
-        let mut label = match vendor {
-            Vendor::Claude => "Claude".to_owned(),
-            Vendor::Codex => "GPT".to_owned(),
-            Vendor::Agy if group.contains("Gemini") || group.is_empty() => "Gemini".to_owned(),
-            // e.g. "Claude and GPT models" through agy: never just "Claude", that is the Claude Code account
-            Vendor::Agy => format!("agy:{}", group.split_whitespace().next().unwrap_or("other")),
-        };
+        let mut label = tool_label(*vendor, group);
         if accounts_of(*vendor) > 1 {
             // names only from the user's own file: the made-up "default" depends on each process's environment
             let name = cfg
@@ -75,7 +70,9 @@ pub fn parts(
             _ => "-".to_owned(), // no reading, or the window has reset since (the value is lower now)
         };
         let mut part = format!("{label} {}/{}%", pct(five), pct(week));
-        if let Some(s) = five.filter(|s| !s.resets_at.is_some_and(|r| r * 1000 <= now_ms)) {
+        if let Some(history) = history
+            && let Some(s) = five.filter(|s| !s.resets_at.is_some_and(|r| r * 1000 <= now_ms))
+        {
             // history read after the snapshot may hold newer readings; forecast from what is shown
             let mut h = history.get(&s.key()).cloned().unwrap_or_default();
             h.retain(|x| x.t <= s.t);
@@ -93,6 +90,17 @@ pub fn parts(
         parts.push(part);
     }
     parts
+}
+
+/// The tool's short name: `Claude`, `GPT`, `Gemini`, or `agy:<first word>` for agy's other model groups.
+pub fn tool_label(vendor: Vendor, group: &str) -> String {
+    match vendor {
+        Vendor::Claude => "Claude".to_owned(),
+        Vendor::Codex => "GPT".to_owned(),
+        Vendor::Agy if group.contains("Gemini") || group.is_empty() => "Gemini".to_owned(),
+        // e.g. "Claude and GPT models" through agy: never just "Claude", that is the Claude Code account
+        Vendor::Agy => format!("agy:{}", group.split_whitespace().next().unwrap_or("other")),
+    }
 }
 
 /// Where the history for the line's forecasts starts: only 5-hour windows that are still live need it.
@@ -195,5 +203,14 @@ mod tests {
             line.contains("Claude:.claude 10/-%") && line.contains("Claude:claude-work 10/-%"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn agy_groups_never_pass_for_the_claude_code_account() {
+        assert_eq!(tool_label(Vendor::Agy, "Gemini Models"), "Gemini");
+        assert_eq!(tool_label(Vendor::Agy, ""), "Gemini");
+        assert_eq!(tool_label(Vendor::Agy, "Claude and GPT models"), "agy:Claude");
+        assert_eq!(tool_label(Vendor::Claude, ""), "Claude");
+        assert_eq!(tool_label(Vendor::Codex, ""), "GPT");
     }
 }

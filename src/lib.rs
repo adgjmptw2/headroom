@@ -9,6 +9,7 @@ pub mod config;
 pub mod game_guard;
 pub mod line;
 pub mod model;
+pub mod panel_layout;
 pub mod paths;
 pub mod predict;
 pub mod proc;

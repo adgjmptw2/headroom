@@ -1,9 +1,14 @@
-//! Headroom in the notification area: an icon whose bar fills with the most-used live 5-hour window, a tooltip with
-//! one line per tool, and a menu with each account's details. No console window, ever.
+//! Headroom in the notification area: an icon showing the most-used live 5-hour percent, a panel with every tool's
+//! 5-hour and weekly use on a left click, and a menu on a right click. No console window, ever.
 //!
-//! The message loop only applies finished views: reading the tools and computing a view (which takes the store lock
-//! and reads history files) happen on worker threads, so a slow disk or a stuck lock holder never freezes the icon.
-#![cfg_attr(windows, windows_subsystem = "windows")]
+//! The message loop only applies finished views: reading the tools and computing a view (which takes the store lock)
+//! happen on worker threads, so a slow disk or a stuck lock holder never freezes the icon.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+mod panel;
 
 #[cfg(not(windows))]
 fn main() {
@@ -17,6 +22,7 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Sender};
@@ -24,16 +30,21 @@ mod app {
 
     use headroom::collectors::{self, AgyMode};
     use headroom::config::{self, Config};
+    use headroom::panel_layout::Rect;
     use headroom::store::Store;
     use headroom::tray_view::{self, View};
-    use headroom::{line, paths, predict, report, time};
+    use headroom::{line, paths, report, time};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, MSG, PostQuitMessage, SetTimer, TranslateMessage,
     };
+
+    use crate::icon;
+    use crate::panel::Panel;
 
     /// Redraw from the store this often (cheap: no tool is asked).
     const SHOW_EVERY: Duration = Duration::from_secs(60);
@@ -41,6 +52,14 @@ mod app {
     const READ_EVERY: Duration = Duration::from_secs(120);
     const REFRESH: &str = "refresh";
     const QUIT: &str = "quit";
+
+    /// A tray mouse event the loop acts on.
+    enum Press {
+        Down(MouseButton),
+        /// With the icon's place, in screen pixels.
+        Up(MouseButton, Rect),
+        Double(MouseButton),
+    }
 
     /// Shared between the loop and the workers.
     struct Work {
@@ -55,11 +74,40 @@ mod app {
     }
 
     pub fn run() {
+        // Real pixels everywhere: crisp text at 125/150 %, and the same units as the tray icon's position.
+        // SAFETY: called before any window exists; failure (an older Windows) only means bitmap scaling.
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if !first_instance() {
             return;
         }
-        // Mouse-over and click events are not used; without a handler they would queue up forever.
-        TrayIconEvent::set_event_handler(Some(|_| {}));
+        // Clicks open and close the panel; other mouse events are dropped (without a handler they queue up forever).
+        let (click_tx, clicks) = mpsc::channel::<Press>();
+        TrayIconEvent::set_event_handler(Some(move |e| {
+            let press = match e {
+                TrayIconEvent::Click {
+                    button,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => Press::Down(button),
+                TrayIconEvent::Click {
+                    rect,
+                    button,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => Press::Up(
+                    button,
+                    Rect::new(
+                        rect.position.x.round() as i32,
+                        rect.position.y.round() as i32,
+                        rect.size.width as i32,
+                        rect.size.height as i32,
+                    ),
+                ),
+                TrayIconEvent::DoubleClick { button, .. } => Press::Double(button),
+                _ => return,
+            };
+            let _ = click_tx.send(press);
+        }));
         let (tx, rx) = mpsc::channel();
         let work = Arc::new(Work {
             store: Store::new(paths::data_dir()),
@@ -69,21 +117,27 @@ mod app {
             views: tx,
         });
         let mut view = tray_view::build(&[], &[], time::now_ms());
+        let mut icon_size = icon::size();
         let Ok(tray) = TrayIconBuilder::new()
             .with_tooltip(&view.tooltip)
-            .with_icon(icon(&view))
+            .with_icon(icon::icon(&view, icon_size))
             .with_menu(Box::new(menu(&view)))
-            .with_menu_on_left_click(true)
+            .with_menu_on_left_click(false)
             .build()
         else {
             return;
         };
+        let panel = Panel::create(&view);
         // A thread timer wakes the message loop once a second, so the checks below run even with no input.
         // SAFETY: a thread timer with no window and no callback; its WM_TIMER is ignored by DispatchMessage.
         unsafe { SetTimer(std::ptr::null_mut(), 0, 1000, None) };
         start_show(&work);
         start_read(&work, AgyMode::Auto);
         let (mut shown, mut read) = (Instant::now(), Instant::now());
+        // The left button went down on the icon (a release dragged in from elsewhere does nothing).
+        let mut left_down = false;
+        // The panel was open (or had just closed) when the left button went down: this click closes it.
+        let mut left_closes = false;
         // SAFETY: MSG is plain data; this is the standard Win32 message pump on this thread.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
@@ -105,6 +159,34 @@ mod app {
                     _ => {}
                 }
             }
+            for press in clicks.try_iter() {
+                let Some(p) = &panel else { continue };
+                match press {
+                    Press::Down(MouseButton::Left) => {
+                        left_down = true;
+                        left_closes = p.is_open() || p.closed_recently();
+                    }
+                    // the second press of a double click comes as this instead: a double click leaves it open
+                    Press::Double(MouseButton::Left) => {
+                        left_down = true;
+                        left_closes = false;
+                    }
+                    Press::Up(MouseButton::Left, rect) if std::mem::take(&mut left_down) => {
+                        if std::mem::take(&mut left_closes) {
+                            p.close();
+                        } else {
+                            p.open(Some(rect));
+                        }
+                    }
+                    // the menu opens on the right button: never both at once
+                    Press::Down(MouseButton::Right) => p.close(),
+                    _ => {}
+                }
+            }
+            if panel.as_ref().is_some_and(Panel::take_refresh) {
+                start_read(&work, AgyMode::Force);
+                read = Instant::now();
+            }
             if read.elapsed() >= READ_EVERY {
                 start_read(&work, AgyMode::Auto);
                 read = Instant::now();
@@ -112,13 +194,24 @@ mod app {
             if shown.elapsed() >= SHOW_EVERY {
                 start_show(&work);
                 shown = Instant::now();
+                // the display scale can change while running
+                let size = icon::size();
+                if size != icon_size {
+                    icon_size = size;
+                    let _ = tray.set_icon(Some(icon::icon(&view, icon_size)));
+                }
             }
             // only the newest finished view matters
             if let Some(next) = rx.try_iter().last()
                 && next != view
             {
-                show(&tray, &view, &next);
+                show(&tray, &view, &next, icon_size);
                 view = next;
+            }
+            if let Some(p) = &panel {
+                // also when the numbers did not change, so "읽는 중…" goes away after an unchanged read
+                p.update(&view, work.reading.load(Ordering::Acquire));
+                p.check_focus();
             }
         }
     }
@@ -170,6 +263,7 @@ mod app {
         });
     }
 
+    /// The tray shows measured values only (no run-out forecasts), so no history is read: just the latest values.
     fn compute(store: &Store) -> View {
         let now = time::now_ms();
         let cfg = Config::load()
@@ -179,23 +273,9 @@ mod app {
         };
         let (latest, state) = (l.latest.clone(), l.state.clone());
         drop(l);
-        let since = latest
-            .samples
-            .values()
-            .filter(|s| s.resets_at.is_some_and(|r| r * 1000 > now) && now - s.t <= predict::STALE_AFTER_MS)
-            .map(|s| s.t - predict::lookback_ms(&s.window))
-            .min();
-        let history = since
-            .and_then(|t| store.read_samples(t).ok())
-            .map(|s| predict::by_key(&s))
-            .unwrap_or_default();
-        let views = report::build(&cfg, &latest, &state, &history, now);
-        let parts = line::parts(Some(&cfg), &latest, &history, now);
+        let views = report::build(&cfg, &latest, &state, &BTreeMap::new(), now);
+        let parts = line::parts(Some(&cfg), &latest, None, now);
         tray_view::build(&views, &parts, now)
-    }
-
-    fn icon(v: &View) -> Icon {
-        Icon::from_rgba(tray_view::icon_rgba(v.level, v.fill), tray_view::ICON, tray_view::ICON).expect("32x32 RGBA")
     }
 
     fn menu(v: &View) -> Menu {
@@ -209,12 +289,12 @@ mod app {
         m
     }
 
-    fn show(tray: &TrayIcon, old: &View, new: &View) {
+    fn show(tray: &TrayIcon, old: &View, new: &View, icon_size: i32) {
         if new.tooltip != old.tooltip {
             let _ = tray.set_tooltip(Some(&new.tooltip));
         }
-        if new.level != old.level || new.fill.round() != old.fill.round() {
-            let _ = tray.set_icon(Some(icon(new)));
+        if new.level != old.level || new.badge() != old.badge() {
+            let _ = tray.set_icon(Some(icon::icon(new, icon_size)));
         }
         if new.rows != old.rows {
             tray.set_menu(Some(Box::new(menu(new))));

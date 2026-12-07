@@ -1,9 +1,13 @@
-//! What the tray shows, kept free of any GUI code so it can be tested: the tooltip, the menu rows, and the icon
-//! (a bar that fills with the most-used live 5-hour window, coloured by how close it is to running out).
+//! What the tray shows, kept free of any GUI code so it can be tested: the tooltip, the menu rows, the icon (a tile
+//! with the most-used live 5-hour percent, coloured by how much is used) and the click panel's rows.
+//!
+//! The tray shows only what was measured: use and reset times. Run-out forecasts stay in the status line and
+//! `headroom status`.
 
+use crate::line;
 use crate::model::{FIVE_HOUR, Vendor, WEEKLY};
-use crate::predict::Outlook;
-use crate::report::AccountView;
+use crate::predict::FULL;
+use crate::report::{AccountView, WindowView};
 use crate::time;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,8 +17,37 @@ pub enum Level {
     Ok,
     /// 70 % or more.
     Warn,
-    /// 90 % or more, used up, or forecast to run out before the reset.
+    /// 90 % or more.
     Danger,
+}
+
+/// How a piece of panel text is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Normal,
+    Muted,
+}
+
+/// One limit window in the panel: `5시간 ━━━━──── 44%` over `17:48 초기화`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelRow {
+    pub label: &'static str,
+    /// `None` when the window reset after the reading: the real value is lower and not known until read again.
+    pub used: Option<f64>,
+    pub level: Level,
+    /// `17:48 초기화`, `초기화됨`, or empty when the tool gave no reset time.
+    pub note: String,
+}
+
+/// One tool in the panel (one account, one model group).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelGroup {
+    pub title: String,
+    /// Age of the newest reading (`방금`, `1시간 전`); empty with no reading.
+    pub age: String,
+    pub rows: Vec<PanelRow>,
+    /// Why there are no rows.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,8 +55,22 @@ pub struct View {
     pub tooltip: String,
     pub rows: Vec<String>,
     pub level: Level,
-    /// Most-used live 5-hour window, 0–100.
+    /// Highest live 5-hour use, 0–100; 100 also when a live weekly window is used up (nothing can be used then).
     pub fill: f64,
+    pub panel: Vec<PanelGroup>,
+    /// When the view was made, `15:54`.
+    pub made_at: String,
+}
+
+impl View {
+    /// The icon's number: `44`, `100`, or `–` with nothing live.
+    pub fn badge(&self) -> String {
+        if self.level == Level::Unknown {
+            "–".to_owned()
+        } else {
+            format!("{:.0}", self.fill.clamp(0.0, 100.0))
+        }
+    }
 }
 
 /// Windows cuts tray tooltips at 127 characters.
@@ -40,8 +87,11 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
         tooltip.push_str(p);
     }
     let mut rows = Vec::new();
+    let mut panel = Vec::new();
     let (mut level, mut fill) = (Level::Unknown, 0.0_f64);
     for v in views {
+        let many = views.iter().filter(|x| x.vendor == v.vendor).count() > 1;
+        panel.extend(groups(v, many, now_ms));
         let name = match v.vendor {
             Vendor::Claude => "Claude",
             Vendor::Codex => "GPT",
@@ -70,29 +120,19 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
             if let Some(r) = w.resets_at_s {
                 cell.push_str(&format!(" (초기화 {})", time::local_short(r, now_ms)));
             }
-            let outlook = w.forecast.as_ref().map(|f| &f.outlook);
-            match outlook {
-                Some(Outlook::RunsOut { at_ms }) => {
-                    cell.push_str(&format!(" → {} 바닥", time::local_short(at_ms / 1000, now_ms)))
-                }
-                Some(Outlook::Exhausted) => cell.push_str(" 다 씀"),
-                _ => {}
-            }
-            // an old reading with no reset time says nothing about the window now
-            if w.window == FIVE_HOUR && !(w.resets_at_s.is_none() && w.stale) {
-                fill = fill.max(w.used_percent);
-                let here = if matches!(outlook, Some(Outlook::RunsOut { .. } | Outlook::Exhausted))
-                    || w.used_percent >= 90.0
-                {
-                    Level::Danger
-                } else if w.used_percent >= 70.0 {
-                    Level::Warn
-                } else {
-                    Level::Ok
-                };
-                level = worse(level, here);
-            }
             cells.push(cell);
+            // an old reading with no reset time says nothing about the window now
+            if w.resets_at_s.is_none() && w.stale {
+                continue;
+            }
+            if w.window == FIVE_HOUR {
+                fill = fill.max(w.used_percent);
+                level = worse(level, level_of(w.used_percent));
+            } else if w.window == WEEKLY && w.used_percent >= FULL {
+                // the 5-hour window cannot be used either
+                fill = 100.0;
+                level = Level::Danger;
+            }
         }
         rows.push(format!("{name} · {}   {}", v.name, cells.join(" · ")));
     }
@@ -101,6 +141,93 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
         rows,
         level,
         fill,
+        panel,
+        made_at: time::local_short(now_ms / 1000, now_ms),
+    }
+}
+
+fn level_of(used: f64) -> Level {
+    if used >= 90.0 {
+        Level::Danger
+    } else if used >= 70.0 {
+        Level::Warn
+    } else {
+        Level::Ok
+    }
+}
+
+/// The panel's groups for one account: one per model group, 5-hour and weekly windows only.
+fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
+    let suffix = if many { format!(" · {}", v.name) } else { String::new() };
+    // (the tool's own group name, group, age of its newest reading)
+    let mut out: Vec<(&str, PanelGroup, i64)> = Vec::new();
+    for w in v
+        .windows
+        .iter()
+        .filter(|w| matches!(w.window.as_str(), FIVE_HOUR | WEEKLY))
+    {
+        let raw = w.group.as_deref().unwrap_or("");
+        let i = match out.iter().position(|(r, _, _)| *r == raw) {
+            Some(i) => i,
+            None => {
+                let g = PanelGroup {
+                    title: line::tool_label(v.vendor, raw),
+                    age: String::new(),
+                    rows: Vec::new(),
+                    note: None,
+                };
+                out.push((raw, g, i64::MAX));
+                out.len() - 1
+            }
+        };
+        out[i].2 = out[i].2.min(w.age_s);
+        out[i].1.rows.push(panel_row(w, now_ms));
+    }
+    if out.is_empty() {
+        return vec![PanelGroup {
+            title: format!("{}{suffix}", line::tool_label(v.vendor, "")),
+            age: String::new(),
+            rows: Vec::new(),
+            note: Some(v.note.clone().unwrap_or_else(|| "값 없음".to_owned())),
+        }];
+    }
+    // two groups with the same short name (e.g. "Gemini Pro" and "Gemini Flash") keep the tool's own names
+    let titles: Vec<String> = out.iter().map(|(_, g, _)| g.title.clone()).collect();
+    out.into_iter()
+        .map(|(raw, mut g, age)| {
+            if !raw.is_empty() && titles.iter().filter(|t| **t == g.title).count() > 1 {
+                // agy's non-Gemini groups keep "agy:" so they never read as the Claude Code account
+                g.title = if v.vendor == Vendor::Agy && !raw.contains("Gemini") {
+                    format!("agy:{raw}")
+                } else {
+                    raw.to_owned()
+                };
+            }
+            g.title.push_str(&suffix);
+            g.age = time::ago(age);
+            g
+        })
+        .collect()
+}
+
+fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
+    let label = if w.window == FIVE_HOUR { "5시간" } else { "주간" };
+    if w.reset_passed {
+        return PanelRow {
+            label,
+            used: None,
+            level: Level::Unknown,
+            note: "초기화됨".to_owned(),
+        };
+    }
+    PanelRow {
+        label,
+        used: Some(w.used_percent),
+        level: level_of(w.used_percent),
+        note: w
+            .resets_at_s
+            .map(|r| format!("{} 초기화", time::local_short(r, now_ms)))
+            .unwrap_or_default(),
     }
 }
 
@@ -114,34 +241,43 @@ fn worse(a: Level, b: Level) -> Level {
     if rank(b) > rank(a) { b } else { a }
 }
 
-pub const ICON: u32 = 32;
+/// The level's colour (icon tile, panel bars): the macOS system green, orange, red and grey.
+pub fn colour(level: Level) -> [u8; 3] {
+    match level {
+        Level::Unknown => [142, 142, 147],
+        Level::Ok => [52, 199, 89],
+        Level::Warn => [255, 159, 10],
+        Level::Danger => [255, 69, 58],
+    }
+}
 
-/// 32×32 RGBA: a light rounded frame, filled from the bottom by `fill` percent in the level's colour.
-pub fn icon_rgba(level: Level, fill: f64) -> Vec<u8> {
-    let n = ICON as usize;
-    let mut px = vec![0u8; n * n * 4];
-    let colour: [u8; 3] = match level {
-        Level::Unknown => [139, 148, 158],
-        Level::Ok => [63, 185, 80],
-        Level::Warn => [210, 153, 34],
-        Level::Danger => [248, 81, 73],
-    };
-    let (x0, x1, y0, y1) = (6usize, 25usize, 2usize, 29usize); // frame, inclusive
-    let inner = (y1 - y0 - 3) as f64; // rows inside the frame
-    let filled = ((fill.clamp(0.0, 100.0) / 100.0) * inner).round() as usize;
-    let filled = if level == Level::Unknown { 0 } else { filled.max(1) };
-    for y in 0..n {
-        for x in 0..n {
-            let frame = (x == x0 || x == x1 || x == x0 + 1 || x == x1 - 1) && (y0 + 1..=y1 - 1).contains(&y)
-                || (y == y0 || y == y1 || y == y0 + 1 || y == y1 - 1) && (x0 + 1..=x1 - 1).contains(&x);
-            let inside = x > x0 + 2 && x < x1 - 2 && y > y0 + 2 && y < y1 - 2;
-            let bar = inside && y >= y1 - 2 - filled;
-            let i = (y * n + x) * 4;
-            if bar {
-                px[i..i + 4].copy_from_slice(&[colour[0], colour[1], colour[2], 255]);
-            } else if frame {
-                px[i..i + 4].copy_from_slice(&[200, 200, 200, 255]);
+/// Number colour on the tile. Dark ink reads best on all four tile colours (contrast 6–10 : 1; white would be
+/// 2–3.5 : 1).
+const INK: [u8; 3] = [20, 20, 20];
+
+/// `size`×`size` RGBA: a rounded tile in the level's colour with the badge on it. `mask` is the badge's coverage
+/// (0–255 per pixel, row by row, `size`×`size`), drawn by the caller with the system's fonts.
+pub fn icon_rgba(level: Level, size: usize, mask: &[u8]) -> Vec<u8> {
+    let tile = colour(level);
+    let s = size as f64;
+    let r = (s / 6.0).max(2.0); // corner radius
+    let mut px = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            // distance past the nearest corner's circle, for a soft edge
+            let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+            let (cx, cy) = (fx.clamp(r, s - r), fy.clamp(r, s - r));
+            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let alpha = (r - d + 0.5).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
             }
+            let c = f64::from(mask.get(y * size + x).copied().unwrap_or(0)) / 255.0;
+            let i = (y * size + x) * 4;
+            for k in 0..3 {
+                px[i + k] = (f64::from(tile[k]) * (1.0 - c) + f64::from(INK[k]) * c).round() as u8;
+            }
+            px[i + 3] = (alpha * 255.0).round() as u8;
         }
     }
     px
@@ -150,10 +286,9 @@ pub fn icon_rgba(level: Level, fill: f64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::predict::{Confidence, Forecast};
-    use crate::report::WindowView;
+    use crate::predict::{Confidence, Forecast, Outlook};
 
-    fn window(window: &str, used: f64, outlook: Option<Outlook>) -> WindowView {
+    fn window(window: &str, used: f64) -> WindowView {
         WindowView {
             window: window.into(),
             group: None,
@@ -165,13 +300,7 @@ mod tests {
             reset_passed: false,
             stale: false,
             source: "x".into(),
-            forecast: outlook.map(|o| Forecast {
-                outlook: o,
-                confidence: Confidence::Low,
-                rate_per_hour: None,
-                bins: 2,
-                span_min: 10.0,
-            }),
+            forecast: None,
         }
     }
 
@@ -188,27 +317,107 @@ mod tests {
     }
 
     #[test]
-    fn worst_live_five_hour_window_sets_the_icon() {
+    fn worst_live_five_hour_window_sets_the_icon_and_no_forecast_is_shown() {
         let now = 1_796_620_000_000;
+        let mut claude = window(FIVE_HOUR, 74.0);
+        claude.forecast = Some(Forecast {
+            outlook: Outlook::RunsOut { at_ms: now + 1_800_000 },
+            confidence: Confidence::High,
+            rate_per_hour: None,
+            bins: 2,
+            span_min: 10.0,
+        });
         let views = [
-            account(
-                Vendor::Claude,
-                vec![
-                    window(FIVE_HOUR, 74.0, Some(Outlook::RunsOut { at_ms: now + 1_800_000 })),
-                    window(WEEKLY, 37.0, None),
-                ],
-            ),
-            account(Vendor::Codex, vec![window(FIVE_HOUR, 32.0, None)]),
+            account(Vendor::Claude, vec![claude, window(WEEKLY, 37.0)]),
+            account(Vendor::Codex, vec![window(FIVE_HOUR, 32.0)]),
             account(Vendor::Agy, vec![]),
         ];
-        let parts = vec!["Claude 74/37% (14:41 바닥)".to_owned(), "GPT 32/42%".to_owned()];
+        let parts = vec!["Claude 74/37%".to_owned(), "GPT 32/42%".to_owned()];
         let v = build(&views, &parts, now);
-        assert_eq!(v.level, Level::Danger, "a runs-out forecast is danger even under 90 %");
-        assert_eq!(v.fill, 74.0);
+        assert_eq!(v.level, Level::Warn, "the colour follows use only");
+        assert_eq!((v.fill, v.badge()), (74.0, "74".to_owned()));
         assert!(v.tooltip.starts_with("Headroom · 5시간/주간\nClaude 74/37%"));
         assert_eq!(v.rows.len(), 3);
-        assert!(v.rows[0].contains("→") && v.rows[0].contains("바닥"), "{}", v.rows[0]);
+        assert!(!v.rows[0].contains("바닥"), "{}", v.rows[0]);
         assert!(v.rows[2].contains("값 없음"));
+        assert!(v.panel.iter().flat_map(|g| &g.rows).all(|r| !r.note.contains("바닥")));
+    }
+
+    #[test]
+    fn panel_has_a_group_per_tool() {
+        let now = 1_796_620_000_000;
+        let mut gone = window(FIVE_HOUR, 60.0);
+        gone.reset_passed = true;
+        let mut other = window(FIVE_HOUR, 12.0);
+        other.group = Some("Claude and GPT models".into());
+        let mut gemini = window(WEEKLY, 93.0);
+        gemini.group = Some("Gemini Models".into());
+        gemini.age_s = 300;
+        let views = [
+            account(Vendor::Claude, vec![window(FIVE_HOUR, 74.0), window(WEEKLY, 37.0)]),
+            account(Vendor::Codex, vec![gone]),
+            account(Vendor::Agy, vec![other, gemini]),
+        ];
+        let v = build(&views, &[], now);
+        let titles: Vec<_> = v.panel.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, ["Claude", "GPT", "agy:Claude", "Gemini"]);
+        let claude = &v.panel[0];
+        assert_eq!(claude.age, "방금");
+        assert_eq!((claude.rows[0].label, claude.rows[0].level), ("5시간", Level::Warn));
+        assert!(claude.rows[0].note.ends_with("초기화"), "{}", claude.rows[0].note);
+        assert_eq!(v.panel[1].rows[0].used, None, "reset since the reading");
+        assert_eq!(v.panel[1].rows[0].note, "초기화됨");
+        assert_eq!(
+            (v.panel[3].rows[0].label, v.panel[3].rows[0].level),
+            ("주간", Level::Danger)
+        );
+        assert_eq!(v.panel[3].age, "5분 전");
+    }
+
+    #[test]
+    fn used_up_week_fills_the_icon_and_empty_accounts_say_why() {
+        let now = 1_796_620_000_000;
+        let mut a = account(Vendor::Claude, vec![window(FIVE_HOUR, 5.0)]);
+        a.name = "a".into();
+        let mut b = account(Vendor::Claude, vec![]);
+        b.name = "b".into();
+        b.note = Some("아직 값 없음".into());
+        let views = [
+            a,
+            b,
+            account(Vendor::Codex, vec![window(FIVE_HOUR, 5.0), window(WEEKLY, 100.0)]),
+        ];
+        let v = build(&views, &[], now);
+        assert_eq!((v.level, v.fill, v.badge()), (Level::Danger, 100.0, "100".to_owned()));
+        assert_eq!(v.panel[0].title, "Claude · a");
+        assert_eq!(v.panel[1].title, "Claude · b");
+        assert_eq!(v.panel[1].note.as_deref(), Some("아직 값 없음"));
+        assert!(v.panel[1].rows.is_empty());
+        assert_eq!(build(&[], &[], now).badge(), "–");
+    }
+
+    #[test]
+    fn groups_with_the_same_short_name_keep_their_own_names() {
+        let mut pro = window(FIVE_HOUR, 20.0);
+        pro.group = Some("Gemini Pro".into());
+        let mut flash = window(FIVE_HOUR, 80.0);
+        flash.group = Some("Gemini Flash".into());
+        let mut flash_week = window(WEEKLY, 30.0);
+        flash_week.group = Some("Gemini Flash".into());
+        let v = build(
+            &[account(Vendor::Agy, vec![pro, flash, flash_week])],
+            &[],
+            1_796_620_000_000,
+        );
+        let titles: Vec<_> = v.panel.iter().map(|g| (g.title.as_str(), g.rows.len())).collect();
+        assert_eq!(titles, [("Gemini Pro", 1), ("Gemini Flash", 2)]);
+        let mut a = window(FIVE_HOUR, 10.0);
+        a.group = Some("Claude Opus".into());
+        let mut b = window(FIVE_HOUR, 20.0);
+        b.group = Some("Claude Sonnet".into());
+        let v = build(&[account(Vendor::Agy, vec![a, b])], &[], 1_796_620_000_000);
+        let titles: Vec<_> = v.panel.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, ["agy:Claude Opus", "agy:Claude Sonnet"]);
     }
 
     #[test]
@@ -222,17 +431,19 @@ mod tests {
     }
 
     #[test]
-    fn icon_fills_from_the_bottom() {
-        let px = icon_rgba(Level::Warn, 50.0);
-        assert_eq!(px.len(), 32 * 32 * 4);
-        let at = |x: usize, y: usize| &px[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
-        assert_eq!(at(15, 25), &[210, 153, 34, 255], "bottom of the bar is filled");
-        assert_eq!(at(15, 6)[3], 0, "top half is empty");
-        assert_eq!(at(6, 15), &[200, 200, 200, 255], "frame");
+    fn icon_is_a_rounded_tile_with_ink_where_the_mask_is() {
+        let n = 16;
+        let mut mask = vec![0u8; n * n];
+        mask[8 * n + 8] = 255;
+        let px = icon_rgba(Level::Warn, n, &mask);
+        assert_eq!(px.len(), n * n * 4);
+        let at = |x: usize, y: usize| &px[(y * n + x) * 4..(y * n + x) * 4 + 4];
+        assert_eq!(at(4, 4), &[255, 159, 10, 255], "tile");
+        assert_eq!(at(8, 8), &[20, 20, 20, 255], "number");
+        assert!(at(0, 0)[3] < 64, "rounded corner");
         assert_eq!(
-            icon_rgba(Level::Unknown, 80.0)[(25 * 32 + 15) * 4 + 3],
-            0,
-            "no data, no bar"
+            icon_rgba(Level::Ok, n, &[])[(8 * n + 8) * 4..(8 * n + 8) * 4 + 3],
+            [52, 199, 89]
         );
     }
 }
