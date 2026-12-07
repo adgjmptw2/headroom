@@ -151,6 +151,17 @@ mod app {
         let mut left_down = false;
         // The panel was open (or had just closed) when the left button went down: this click closes it.
         let mut left_closes = false;
+        // Menu clicks are handled on this thread while the menu's message is dispatched — by this loop or by a name
+        // dialog's own loop: Quit posts the quit message right there, so an open dialog closes and the tray ends.
+        let (menu_tx, menu_rx) = mpsc::channel::<String>();
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+            if e.id.0 == QUIT {
+                // SAFETY: posts WM_QUIT to the calling (tray) thread's queue.
+                unsafe { PostQuitMessage(0) };
+            } else {
+                let _ = menu_tx.send(e.id.0.clone());
+            }
+        })));
         // SAFETY: MSG is plain data; this is the standard Win32 message pump on this thread.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
@@ -162,14 +173,10 @@ mod app {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            while let Ok(e) = MenuEvent::receiver().try_recv() {
-                match e.id.0.as_str() {
-                    QUIT => unsafe { PostQuitMessage(0) },
-                    REFRESH => {
-                        start_read(&work, AgyMode::Force);
-                        read = Instant::now();
-                    }
-                    _ => {}
+            for id in menu_rx.try_iter() {
+                if id == REFRESH {
+                    start_read(&work, AgyMode::Force);
+                    read = Instant::now();
                 }
             }
             for press in clicks.try_iter() {

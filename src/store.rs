@@ -131,9 +131,9 @@ pub struct State {
 }
 
 impl State {
-    /// Whether any login was seen at `scope`.
+    /// Whether any login was seen at `scope` (also one that moved on to another folder since).
     pub fn has_logins(&self, scope: &str) -> bool {
-        self.logins.values().any(|m| m.scope == scope)
+        self.active_login.contains_key(scope) || self.logins.values().any(|m| m.scope == scope)
     }
 }
 
@@ -222,9 +222,11 @@ impl Locked<'_> {
                 if same && (s.t <= prev.t || s.t - prev.t < REPEAT_GAP_MS) {
                     continue;
                 }
-                // Within one window use only goes up: a newer reading that is lower is an older value another session
-                // (another Claude Code window) is still showing. Older readings arriving late stay history.
-                if s.t >= prev.t
+                // Within one window a Claude status line's use only goes up: a newer reading that is lower is an
+                // older value another Claude Code window is still showing. Other tools report real decreases (a
+                // rate-limited meter read as 100 % recovers); older readings arriving late stay history.
+                if s.source == "statusline"
+                    && s.t >= prev.t
                     && prev.resets_at.is_some()
                     && prev.resets_at == s.resets_at
                     && s.used_percent + 0.5 < prev.used_percent
@@ -460,17 +462,26 @@ mod tests {
         let store = Store::new(tmp.path().to_path_buf());
         let t0 = 1_796_400_000_000;
         let mut l = store.lock().unwrap();
+        let line = |t, used| Sample {
+            vendor: Vendor::Claude,
+            account: "id:a".into(),
+            source: "statusline".into(),
+            ..s(t, used)
+        };
         // one session asked just now (13 %), another still shows what it saw before (0 %), same window
-        assert_eq!(l.record(&[s(t0, 13.0)]).unwrap(), 1);
-        assert_eq!(l.record(&[s(t0 + 6_000, 0.0)]).unwrap(), 0);
-        assert_eq!(l.record(&[s(t0 + 9_000, 15.0)]).unwrap(), 1);
+        assert_eq!(l.record(&[line(t0, 13.0)]).unwrap(), 1);
+        assert_eq!(l.record(&[line(t0 + 6_000, 0.0)]).unwrap(), 0);
+        assert_eq!(l.record(&[line(t0 + 9_000, 15.0)]).unwrap(), 1);
         // a new window may start lower
         let next = Sample {
             resets_at: Some(1_796_500_000),
-            ..s(t0 + 20_000, 1.0)
+            ..line(t0 + 20_000, 1.0)
         };
         assert_eq!(l.record(&[next]).unwrap(), 1);
-        assert_eq!(l.latest.samples.values().next().unwrap().used_percent, 1.0);
+        // other tools' decreases are real (Codex here)
+        assert_eq!(l.record(&[s(t0, 50.0), s(t0 + 70_000, 40.0)]).unwrap(), 2);
+        let codex = l.latest.samples.values().find(|x| x.vendor == Vendor::Codex).unwrap();
+        assert_eq!(codex.used_percent, 40.0);
     }
 
     #[test]

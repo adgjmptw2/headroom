@@ -159,8 +159,20 @@ fn statusline() {
                 }
                 changed |= l.note_login(Vendor::Claude, &scope, lg, &id, now).unwrap_or(false);
             }
-            // once logins are told apart, a reading nobody can place would show as one more account
-            None if l.state.has_logins(&scope) => samples.clear(),
+            // signed out: an older session's readings still belong to whose reset times they carry; the place has no
+            // login now. Before logins were told apart, the folder's own readings as before.
+            None if l.state.has_logins(&scope) => {
+                match collectors::claude::owner(&l.latest, &l.state, &scope, &samples) {
+                    Some(whose) => samples.iter_mut().for_each(|s| s.account = whose.clone()),
+                    None => samples.clear(),
+                }
+                if l.state.active_login.get(&scope).map(String::as_str) != Some(identity::SIGNED_OUT) {
+                    l.state
+                        .active_login
+                        .insert(scope.clone(), identity::SIGNED_OUT.to_owned());
+                    changed = true;
+                }
+            }
             None => {}
         }
         if !samples.is_empty() {

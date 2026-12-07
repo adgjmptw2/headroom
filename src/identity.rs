@@ -31,6 +31,9 @@ pub fn is_login(account: &str) -> bool {
 /// Where agy logs in: one place for the machine.
 pub const AGY_SCOPE: &str = "agy";
 
+/// The login a place is on when it is signed out (`active_login`): no login id is empty.
+pub const SIGNED_OUT: &str = "";
+
 /// Where a Claude login logs in: its config folder.
 pub fn claude_scope(folder_id: &str) -> String {
     format!("claude|{folder_id}")
@@ -108,6 +111,7 @@ fn oauth_login(o: OAuthAccount) -> Option<Login> {
     let uuid = o.uuid.filter(|u| !u.trim().is_empty())?;
     let label = match (o.email.as_deref(), o.display.as_deref()) {
         (Some(e), _) if e.contains('@') => mask_email(e),
+        (_, Some(d)) if d.contains('@') => mask_email(d),
         (_, Some(d)) if !d.trim().is_empty() => d.trim().to_owned(),
         _ => "Claude 계정".to_owned(),
     };
@@ -228,6 +232,12 @@ mod tests {
         assert!(
             claude_login(b"{\"oauthAccount\":").is_err(),
             "half a file is not a logout"
+        );
+        let only_name = claude_login(br#"{"oauthAccount":{"accountUuid":"u","displayName":"alice@example.com"}}"#);
+        assert_eq!(
+            only_name.unwrap().unwrap().label,
+            "al…e@example.com",
+            "an email as the name is masked too"
         );
     }
 

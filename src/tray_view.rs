@@ -137,7 +137,7 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
             if w.reset_passed {
                 // a new window with nothing used yet
                 cells.push(format!("{label} 0%"));
-                if w.window == FIVE_HOUR {
+                if w.window == FIVE_HOUR && v.active {
                     level = worse(level, Level::Ok);
                 }
                 continue;

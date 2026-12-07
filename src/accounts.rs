@@ -35,26 +35,31 @@ impl Directory {
         self.overrides.get(&(vendor, id.to_owned())).is_some_and(|e| e.hidden)
     }
 
-    /// Not a login, or the login its place is on now. A login whose place is unknown counts as current.
+    /// Not a login, or a login some place is on now (one account can be logged in in two folders). A login whose place
+    /// was never seen counts as current; one whose place signed out does not.
     pub fn current(&self, vendor: Vendor, id: &str) -> bool {
-        if !is_login(id) {
+        if !is_login(id) || self.active.values().any(|a| a == id) {
             return true;
         }
         match self.logins.get(&format!("{}|{id}", vendor.as_str())) {
-            Some(m) => self.active.get(&m.scope).is_none_or(|a| a == id),
+            Some(m) => !self.active.contains_key(&m.scope),
             None => true,
         }
     }
 
-    /// The user's name for it, else a login's label (a masked email).
-    pub fn name(&self, vendor: Vendor, id: &str) -> Option<String> {
+    /// The name the user gave it, if any (not a login's label).
+    pub fn given_name(&self, vendor: Vendor, id: &str) -> Option<String> {
         self.overrides
             .get(&(vendor, id.to_owned()))
             .and_then(|e| e.name.as_deref())
             .map(str::trim)
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
-            .or_else(|| self.label(vendor, id))
+    }
+
+    /// The user's name for it, else a login's label (a masked email).
+    pub fn name(&self, vendor: Vendor, id: &str) -> Option<String> {
+        self.given_name(vendor, id).or_else(|| self.label(vendor, id))
     }
 
     /// A login's own label (a masked email or display name).
@@ -120,5 +125,17 @@ mod tests {
         assert!(d.current(Vendor::Claude, "id:unknown"));
         assert_eq!(d.logins_of(Vendor::Claude).count(), 2);
         assert_eq!(d.logins_of(Vendor::Agy).count(), 0);
+        // `a` is logged in in a second folder too: current there
+        let mut two = st.clone();
+        two.active_login.insert(claude_scope("d:\\work"), "id:a".into());
+        assert!(Directory::new(Some(&cfg), &two).current(Vendor::Claude, "id:a"));
+        // the folder signed out: neither is current
+        let mut out = st.clone();
+        out.active_login.insert(
+            claude_scope("c:\\users\\me\\.claude"),
+            crate::identity::SIGNED_OUT.into(),
+        );
+        let d = Directory::new(Some(&cfg), &out);
+        assert!(!d.current(Vendor::Claude, "id:a") && !d.current(Vendor::Claude, "id:b"));
     }
 }

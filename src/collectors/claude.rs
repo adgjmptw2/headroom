@@ -16,7 +16,9 @@ use crate::store::{FileStamp, Latest, State};
 /// session that has not asked anything since `/login` still shows the limits of the account it had, while the folder
 /// already says the new one. Two accounts do not share reset times to the second. `None`: no login matches.
 pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample]) -> Option<String> {
-    if samples.is_empty() || samples.iter().any(|s| s.resets_at.is_none()) {
+    // the windows that say when they reset; one alone is enough
+    let timed: Vec<&Sample> = samples.iter().filter(|s| s.resets_at.is_some()).collect();
+    if timed.is_empty() {
         return None;
     }
     state
@@ -25,7 +27,7 @@ pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample]) ->
         .filter(|(_, m)| m.vendor == Vendor::Claude && m.scope == scope)
         .filter_map(|(k, _)| k.split_once('|').map(|(_, id)| id))
         .find(|id| {
-            samples.iter().all(|s| {
+            timed.iter().all(|s| {
                 latest
                     .samples
                     .get(&format!("claude|{id}||{}", s.window))
@@ -216,6 +218,13 @@ mod tests {
             None,
             "another folder"
         );
+        let no_weekly_reset = parse_statusline(
+            br#"{"rate_limits":{"five_hour":{"used_percentage":80,"resets_at":1000},"seven_day":{"used_percentage":40}}}"#,
+            "folder",
+            5,
+        );
+        assert_eq!(no_weekly_reset.len(), 2);
+        assert_eq!(owner(&latest, &st, scope, &no_weekly_reset).as_deref(), Some("id:old"));
     }
 
     #[test]

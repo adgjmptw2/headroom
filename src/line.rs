@@ -64,7 +64,13 @@ pub fn parts(
     let mut parts = Vec::new();
     for ((vendor, account, group), (five, week)) in &rows {
         let mut label = tool_label(*vendor, group);
-        if accounts_of(*vendor) > 1 {
+        if let Some(given) = people
+            .given_name(*vendor, account)
+            .filter(|_| accounts_of(*vendor) == 1)
+        {
+            // the user named it: say which account is in use
+            label = format!("{label}:{given}");
+        } else if accounts_of(*vendor) > 1 {
             // names only from the user's own file: the made-up "default" depends on each process's environment
             let name = people
                 .name(*vendor, account)
