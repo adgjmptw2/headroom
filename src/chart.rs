@@ -96,6 +96,10 @@ impl Cache {
     /// Adds a reading; one at the same time as a kept one replaces it (the later write wins, as in `latest.json`).
     /// Whether anything changed.
     pub fn add(&mut self, s: &Sample) -> bool {
+        // taken after its own window reset (an idle session): it says nothing about any window
+        if s.resets_at.is_some_and(|r| r * 1000 <= s.t) {
+            return false;
+        }
         let key = s.key();
         let v = match self.series.get_mut(&key) {
             Some(v) => v,
@@ -514,6 +518,21 @@ mod tests {
         // nothing new: nothing read
         c.read_new(&store).unwrap();
         assert_eq!(c.series["codex|c:\\codex||five_hour"].len(), 2);
+        // a day file replaced by a shorter one, first with half a line, then whole lines: read from its start
+        let day = dir
+            .path()
+            .join("samples")
+            .join(format!("{}.jsonl", crate::time::day_of(now)));
+        std::fs::write(&day, b"{\"t\":").unwrap();
+        c.read_new(&store).unwrap();
+        let line = serde_json::to_string(&s(now - MIN, 55.0)).unwrap();
+        std::fs::write(&day, format!("{line}\n{line}\n{line}\n")).unwrap();
+        c.read_new(&store).unwrap();
+        assert!(c.series["codex|c:\\codex||five_hour"].iter().any(|p| p.used == 55.0));
+        // a reading taken after its own window reset is not kept
+        let mut ended = s(now, 80.0);
+        ended.resets_at = Some((now - MIN) / 1000);
+        assert!(!c.add(&ended));
     }
 
     #[test]

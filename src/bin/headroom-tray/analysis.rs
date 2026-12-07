@@ -71,6 +71,8 @@ struct State {
     pick: Pick,
     /// The first account the list shows (the wheel scrolls it).
     first: usize,
+    /// Wheel movement not yet a whole row.
+    wheel: i32,
     /// The last layout drawn: what a click or the pointer is over.
     screen: Option<Screen>,
     /// The pointer, client pixels, while it is over the window.
@@ -205,6 +207,7 @@ fn show(ui: &UiConfig, activate: bool) {
             data: None,
             pick: Pick::default(),
             first: 0,
+            wheel: 0,
             screen: None,
             pointer: None,
             hover: None,
@@ -320,8 +323,18 @@ fn worker(hwnd: HWND) -> (Sender<()>, Receiver<Data>) {
 /// cannot be read for a moment (defaults would show hidden accounts again).
 fn read(store: &Store, cache: &mut Cache, cfg: &mut Option<Config>, closed: impl Fn() -> bool) -> Option<Data> {
     let now = time::now_ms();
-    if let Ok(c) = Config::load() {
-        *cfg = Some(c);
+    // held by another program for a moment: a few tries; a file that stays unreadable gets the defaults, as in the tray
+    for attempt in 0..5 {
+        match Config::load() {
+            Ok(c) => {
+                *cfg = Some(c);
+                break;
+            }
+            Err(_) if cfg.is_none() && attempt < 4 && !closed() => {
+                std::thread::sleep(std::time::Duration::from_millis(100))
+            }
+            Err(_) => break,
+        }
     }
     let cfg = cfg.get_or_insert_with(|| Config::from_text(config::config_path(), None).expect("defaults always load"));
     // another process holds the lock only for a moment; never wait on it past the window's life
@@ -832,16 +845,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // the wheel scrolls the account list when it is longer than the window
         WM_MOUSEWHEEL => {
-            let notches = i32::from(((wp >> 16) & 0xFFFF) as u16 as i16) / 120;
+            let delta = i32::from(((wp >> 16) & 0xFFFF) as u16 as i16);
             let changed = with(|s| {
+                // touchpads send small steps: they add up to whole rows
+                s.wheel += delta;
+                let notches = s.wheel / 120;
+                s.wheel %= 120;
                 let (n, rows) = (
                     s.data.as_ref().map_or(0, |d| d.entries.len()),
                     s.screen.as_ref().map_or(0, |sc| sc.rows),
                 );
                 let most = n.saturating_sub(rows);
-                let next = (s.first as i32 - notches).clamp(0, most as i32) as usize;
+                let next = (s.first.min(most) as i32 - notches).clamp(0, most as i32) as usize;
                 let changed = next != s.first;
                 s.first = next;
+                if changed {
+                    // another row is under the pointer now; the next move finds it
+                    s.hover = None;
+                }
                 changed
             });
             if changed == Some(true) {
@@ -976,6 +997,7 @@ mod tests {
                     data: Some(Data { entries: entries(now) }),
                     pick: Pick::default(),
                     first: 0,
+                    wheel: 0,
                     screen: None,
                     pointer: Some((w * 2 / 3, h * 3 / 4)),
                     hover: Some(Hit::Span(Span::Week)),

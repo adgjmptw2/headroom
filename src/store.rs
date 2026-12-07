@@ -253,7 +253,14 @@ impl Store {
                 Err(e) => return Err(e),
             };
             let len = file.metadata()?.len();
-            let from = cursor.get(&name).copied().filter(|c| *c <= len).unwrap_or(0);
+            let from = match cursor.get(&name) {
+                Some(c) if *c <= len => *c,
+                _ => {
+                    // new, or replaced by a shorter file: from its start
+                    cursor.remove(&name);
+                    0
+                }
+            };
             if from == len {
                 continue;
             }
