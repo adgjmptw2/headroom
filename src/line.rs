@@ -13,7 +13,7 @@ use crate::time;
 /// A window pair of one account: (5-hour, weekly).
 type Pair<'a> = (Option<&'a Sample>, Option<&'a Sample>);
 
-/// `5h/7d · Claude 60/36% · GPT 14/40% · Gemini 5/27% · Claude 14:28 바닥`
+/// `5h/7d · Claude 60/36% (14:28 바닥) · GPT 14/40% · Gemini 5/27%` — a warning sits next to its own tool.
 pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String, Vec<Sample>>, now_ms: i64) -> String {
     // (vendor, account, group) → (5h, weekly)
     let mut rows: BTreeMap<(Vendor, String, String), Pair> = BTreeMap::new();
@@ -35,7 +35,6 @@ pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String,
             .len()
     };
     let mut parts = Vec::new();
-    let mut warnings = Vec::new();
     for ((vendor, account, group), (five, week)) in &rows {
         let mut label = match vendor {
             Vendor::Claude => "Claude".to_owned(),
@@ -54,7 +53,7 @@ pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String,
             Some(s) if !s.resets_at.is_some_and(|r| r * 1000 <= now_ms) => format!("{:.0}", s.used_percent),
             _ => "-".to_owned(), // no reading, or the window has reset since (the value is lower now)
         };
-        parts.push(format!("{label} {}/{}%", pct(five), pct(week)));
+        let mut part = format!("{label} {}/{}%", pct(five), pct(week));
         if let Some(s) = five {
             let mut h = history.get(&s.key()).cloned().unwrap_or_default();
             if h.iter().all(|x| x.t < s.t) {
@@ -62,22 +61,18 @@ pub fn compact(cfg: Option<&Config>, latest: &Latest, history: &BTreeMap<String,
             }
             match predict::forecast(&h, now_ms).map(|f| f.outlook) {
                 Some(Outlook::RunsOut { at_ms }) => {
-                    warnings.push(format!("{label} {} 바닥", time::local_short(at_ms / 1000, now_ms)))
+                    part.push_str(&format!(" ({} 바닥)", time::local_short(at_ms / 1000, now_ms)))
                 }
-                Some(Outlook::Exhausted) => warnings.push(format!("{label} 다 씀")),
+                Some(Outlook::Exhausted) => part.push_str(" (다 씀)"),
                 _ => {}
             }
         }
+        parts.push(part);
     }
     if parts.is_empty() {
         return String::new();
     }
-    let mut out = format!("5h/7d · {}", parts.join(" · "));
-    if !warnings.is_empty() {
-        out.push_str(" · ");
-        out.push_str(&warnings.join(" · "));
-    }
-    out
+    format!("5h/7d · {}", parts.join(" · "))
 }
 
 /// Where the history for the line's forecasts starts: only 5-hour windows that are still live need it.
@@ -160,11 +155,9 @@ mod tests {
         }
         let history = predict::by_key(&all);
         let line = compact(None, &latest, &history, NOW);
-        assert!(
-            line.starts_with("5h/7d · Claude 60/36% · GPT -/40% · Gemini 5/27% · Claude "),
-            "{line}"
-        );
-        assert!(line.ends_with(" 바닥"), "{line}");
+        assert!(line.starts_with("5h/7d · Claude 60/36% ("), "{line}");
+        assert!(line.contains(" 바닥) · GPT -/40% · Gemini 5/27%"), "{line}");
+        assert_eq!(line.matches("Claude").count(), 1, "{line}");
         assert_eq!(history_since(&latest, NOW), Some(NOW - 60 * MIN));
         assert_eq!(compact(None, &Latest::default(), &history, NOW), "");
     }
