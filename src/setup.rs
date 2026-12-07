@@ -42,6 +42,23 @@ pub fn is_ours(v: &Value) -> bool {
 pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<Outcome, String> {
     let settings = dir.join("settings.json");
     let id = paths::folder_id(dir);
+    let new = json!({ "type": "command", "command": command_for(exe) });
+    if action == Action::Show {
+        // A preview touches nothing, not even the store.
+        let before = read_settings(&settings)?.get("statusLine").cloned();
+        let (after, message) = if before.as_ref().is_some_and(is_ours) {
+            (before.clone(), "이미 켜져 있습니다.")
+        } else {
+            (Some(new), "바꿀 내용입니다. 적용하려면 --apply 를 붙이세요.")
+        };
+        return Ok(Outcome {
+            settings,
+            before,
+            after,
+            changed: false,
+            message: message.to_owned(),
+        });
+    }
     // Held from reading settings.json to the last write, so two runs cannot interleave.
     let mut l = store.lock().map_err(|e| e.to_string())?;
     let mut root = read_settings(&settings)?;
@@ -54,17 +71,10 @@ pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<O
         message: message.to_owned(),
     };
     match action {
-        Action::Show | Action::Apply => {
+        Action::Show => unreachable!("handled above"),
+        Action::Apply => {
             if before.as_ref().is_some_and(is_ours) {
                 return Ok(outcome(before.clone(), false, "이미 켜져 있습니다."));
-            }
-            let new = json!({ "type": "command", "command": command_for(exe) });
-            if action == Action::Show {
-                return Ok(outcome(
-                    Some(new),
-                    false,
-                    "바꿀 내용입니다. 적용하려면 --apply 를 붙이세요.",
-                ));
             }
             l.state
                 .claude_previous_statusline
@@ -228,6 +238,16 @@ mod tests {
         assert!(claude(&dir, Path::new(EXE), Action::Undo, &store).is_err());
         let now: Value = serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!(now, theirs);
+    }
+
+    #[test]
+    fn preview_does_not_touch_the_store() {
+        let (tmp, dir, store) = setup();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("state.json"), "{").unwrap();
+        claude(&dir, Path::new(EXE), Action::Show, &store).unwrap();
+        assert_eq!(fs::read_to_string(data.join("state.json")).unwrap(), "{");
     }
 
     #[test]

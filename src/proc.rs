@@ -146,13 +146,15 @@ pub fn shell(command: &str) -> Command {
 fn git_bash() -> Option<PathBuf> {
     let from_env = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from);
     let usual = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+    // every git.exe on PATH, not just the first (the first can be a shim with no bash beside it)
     let near_git = std::env::var_os("PATH")
-        .and_then(|p| {
+        .map(|p| {
             std::env::split_paths(&p)
-                .map(|d| d.join("git.exe"))
-                .find(|g| g.is_file())
+                .filter(|d| d.join("git.exe").is_file())
+                .filter_map(|d| Some(d.parent()?.join("bin").join("bash.exe")))
+                .collect::<Vec<_>>()
         })
-        .and_then(|g| Some(g.parent()?.parent()?.join("bin").join("bash.exe")));
+        .unwrap_or_default();
     from_env
         .into_iter()
         .chain([usual])

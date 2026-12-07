@@ -230,7 +230,11 @@ fn setup_claude(dir: Option<PathBuf>, account: Option<String>, apply: bool, undo
     let dir = match (dir, account) {
         // `~` is not expanded by cmd, and `.` must become the real folder before it names an account
         (Some(d), _) => {
-            let d = paths::expand(&d.to_string_lossy());
+            let d = if d.to_string_lossy().starts_with('~') {
+                paths::expand(&d.to_string_lossy())
+            } else {
+                d
+            };
             std::path::absolute(&d).unwrap_or(d)
         }
         (None, Some(name)) => cfg

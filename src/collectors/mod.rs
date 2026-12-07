@@ -59,6 +59,8 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
                 l.state.codex_cursor.insert(id, newest);
             }
         }
+        l.prune(time::now_ms())?;
+        // Decided and stamped last, right before the lock is released and agy starts.
         let now_ms = time::now_ms();
         let run = match agy_mode {
             AgyMode::Skip => false,
@@ -70,7 +72,6 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
             l.state.agy_started = Some(now_ms);
         }
         l.save_state()?;
-        l.prune(now_ms)?;
         exe.map(|e| (e, now_ms))
     };
     if let Some((exe, stamp)) = agy_exe {
