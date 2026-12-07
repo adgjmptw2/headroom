@@ -1,0 +1,13 @@
+{
+  "hook_event_name": "Status",
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "C:\\Users\\me\\.claude\\projects\\C--work\\00000000-0000-0000-0000-000000000000.jsonl",
+  "cwd": "C:\\work",
+  "model": { "id": "claude-opus-5-5", "display_name": "Opus 5.5" },
+  "workspace": { "current_dir": "C:\\work", "project_dir": "C:\\work" },
+  "version": "2.1.337",
+  "rate_limits": {
+    "five_hour": { "used_percentage": 32.4, "resets_at": 1796500000 },
+    "seven_day": { "used_percentage": 61, "resets_at": 1796900000 }
+  }
+}

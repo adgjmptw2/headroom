@@ -1,0 +1,232 @@
+//! `%LOCALAPPDATA%\headroom\`:
+//! - `samples/YYYY-MM-DD.jsonl` — every reading (UTC day), kept [`KEEP_DAYS`] days
+//! - `latest.json` — newest reading per account · window
+//! - `state.json` — Codex log cursors, agy run times, previous Claude status lines
+//! - `lock` — held while any of the above is read or written (several Claude sessions write at once)
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::model::Sample;
+use crate::time;
+
+pub const KEEP_DAYS: i64 = 30;
+/// The same value again within this gap is not written (the status line fires many times a minute).
+pub const REPEAT_GAP_MS: i64 = 60_000;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Latest {
+    #[serde(default)]
+    pub samples: BTreeMap<String, Sample>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct State {
+    /// Newest Codex log event already read, per account id (epoch ms).
+    #[serde(default)]
+    pub codex_cursor: BTreeMap<String, i64>,
+    /// Set while one process runs `agy usage`, so a second one does not start it too.
+    #[serde(default)]
+    pub agy_started: Option<i64>,
+    #[serde(default)]
+    pub agy_last_ok: Option<i64>,
+    #[serde(default)]
+    pub agy_last_fail: Option<i64>,
+    #[serde(default)]
+    pub agy_error: Option<String>,
+    /// `statusLine` that `setup claude` replaced, per Claude account id (`null` = there was none).
+    #[serde(default)]
+    pub claude_previous_statusline: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub pruned_day: Option<String>,
+}
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+/// The store with its lock held. Dropping it releases the lock.
+pub struct Locked<'a> {
+    dir: &'a Path,
+    _lock: File,
+    pub latest: Latest,
+    pub state: State,
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> Store {
+        Store { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn lock(&self) -> io::Result<Locked<'_>> {
+        fs::create_dir_all(self.dir.join("samples"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join("lock"))?;
+        lock.lock()?;
+        Ok(Locked {
+            dir: &self.dir,
+            _lock: lock,
+            latest: read_json(&self.dir.join("latest.json")),
+            state: read_json(&self.dir.join("state.json")),
+        })
+    }
+}
+
+impl Locked<'_> {
+    /// Appends new readings to the day files and moves `latest` forward. Returns how many were written.
+    pub fn record(&mut self, samples: &[Sample]) -> io::Result<usize> {
+        let mut by_day: BTreeMap<String, String> = BTreeMap::new();
+        let mut written = 0;
+        for s in samples {
+            let key = s.key();
+            if let Some(prev) = self.latest.samples.get(&key) {
+                let same = prev.used_percent == s.used_percent && prev.resets_at == s.resets_at;
+                if same && (s.t <= prev.t || s.t - prev.t < REPEAT_GAP_MS) {
+                    continue;
+                }
+            }
+            let mut line = serde_json::to_string(s).map_err(io::Error::other)?;
+            line.push('\n');
+            by_day.entry(time::day_of(s.t)).or_default().push_str(&line);
+            written += 1;
+            if self.latest.samples.get(&key).is_none_or(|p| s.t >= p.t) {
+                self.latest.samples.insert(key, s.clone());
+            }
+        }
+        for (day, text) in by_day {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("samples").join(format!("{day}.jsonl")))?;
+            f.write_all(text.as_bytes())?;
+        }
+        if written > 0 {
+            write_json(&self.dir.join("latest.json"), &self.latest)?;
+        }
+        Ok(written)
+    }
+
+    pub fn save_state(&self) -> io::Result<()> {
+        write_json(&self.dir.join("state.json"), &self.state)
+    }
+
+    /// Deletes day files older than [`KEEP_DAYS`]; runs at most once a day.
+    pub fn prune(&mut self, now_ms: i64) -> io::Result<usize> {
+        let today = time::day_of(now_ms);
+        if self.state.pruned_day.as_deref() == Some(today.as_str()) {
+            return Ok(0);
+        }
+        let oldest = time::day_of(now_ms - KEEP_DAYS * 86_400_000);
+        let mut removed = 0;
+        for entry in fs::read_dir(self.dir.join("samples"))? {
+            let path = entry?.path();
+            let Some(day) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // Day names sort as dates; anything that is not a day file is left alone.
+            if day.len() == 10 && path.extension().is_some_and(|e| e == "jsonl") && day < oldest.as_str() {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        self.state.pruned_day = Some(today);
+        self.save_state()?;
+        Ok(removed)
+    }
+}
+
+fn read_json<T: Default + DeserializeOwned>(path: &Path) -> T {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            eprintln!("headroom: {} is unreadable ({e}); starting over", path.display());
+            T::default()
+        }),
+        Err(_) => T::default(),
+    }
+}
+
+/// Temp file, then rename — readers never see half a file.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(io::Error::other)?)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Vendor;
+
+    fn s(t: i64, used: f64) -> Sample {
+        Sample {
+            t,
+            vendor: Vendor::Codex,
+            account: "c:\\a\\.codex".into(),
+            window: "five_hour".into(),
+            group: None,
+            used_percent: used,
+            resets_at: Some(1_796_484_242),
+            source: "rollout".into(),
+        }
+    }
+
+    fn lines(dir: &Path) -> usize {
+        fs::read_dir(dir.join("samples"))
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap().lines().count())
+            .sum()
+    }
+
+    #[test]
+    fn skips_repeats_and_keeps_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let t0 = 1_796_400_000_000;
+        let mut l = store.lock().unwrap();
+        assert_eq!(
+            l.record(&[
+                s(t0, 10.0),
+                s(t0 + 5_000, 10.0),
+                s(t0 + 70_000, 10.0),
+                s(t0 + 80_000, 12.0)
+            ])
+            .unwrap(),
+            3
+        );
+        // older event with a different value: kept in history, latest stays newest
+        assert_eq!(l.record(&[s(t0 - 1_000, 9.0)]).unwrap(), 1);
+        drop(l);
+        let l = store.lock().unwrap();
+        let newest = l.latest.samples.values().next().unwrap();
+        assert_eq!((newest.t, newest.used_percent), (t0 + 80_000, 12.0));
+        assert_eq!(lines(tmp.path()), 4);
+    }
+
+    #[test]
+    fn prunes_old_day_files_once_a_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let now = time::parse_rfc3339_ms("2026-12-07T00:00:00Z").unwrap();
+        let mut l = store.lock().unwrap();
+        for day in ["2026-10-01", "2026-11-06", "2026-11-08", "notes"] {
+            fs::write(tmp.path().join("samples").join(format!("{day}.jsonl")), "{}\n").unwrap();
+        }
+        assert_eq!(l.prune(now).unwrap(), 2);
+        fs::write(tmp.path().join("samples").join("2026-09-01.jsonl"), "{}\n").unwrap();
+        assert_eq!(l.prune(now).unwrap(), 0, "already pruned today");
+    }
+}

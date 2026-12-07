@@ -1,0 +1,101 @@
+pub mod agy;
+pub mod claude;
+pub mod codex;
+
+use std::time::Instant;
+
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::model::Vendor;
+use crate::store::Store;
+use crate::time;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgyMode {
+    /// Run when the cooldown has passed.
+    Auto,
+    Force,
+    Skip,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub codex_new: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy: Option<AgyRun>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgyRun {
+    pub ok: bool,
+    pub new: usize,
+    pub ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Reads new Codex log events for every Codex account, then `agy usage` if asked or due.
+/// The store lock is not held while agy runs (it takes seconds and status lines must not wait).
+pub fn collect(cfg: &Config, store: &Store, now_ms: i64, agy_mode: AgyMode) -> std::io::Result<Report> {
+    let mut rep = Report::default();
+    let agy_exe = {
+        let mut l = store.lock()?;
+        for acc in cfg.of(Vendor::Codex) {
+            let Some(dir) = &acc.dir else {
+                continue;
+            };
+            let since = l.state.codex_cursor.get(&acc.id).copied().unwrap_or(0);
+            let samples = codex::scan(dir, &acc.id, since);
+            if let Some(newest) = samples.iter().map(|s| s.t).max() {
+                rep.codex_new += l.record(&samples)?;
+                l.state.codex_cursor.insert(acc.id.clone(), newest);
+            }
+        }
+        let run = match agy_mode {
+            AgyMode::Skip => false,
+            AgyMode::Force => !agy::running(&l.state, now_ms),
+            AgyMode::Auto => agy::due(&l.state, now_ms),
+        };
+        let exe = cfg.agy_exe.clone().filter(|_| run);
+        if exe.is_some() {
+            l.state.agy_started = Some(now_ms);
+        }
+        l.save_state()?;
+        l.prune(now_ms)?;
+        exe
+    };
+    if let Some(exe) = agy_exe {
+        let start = Instant::now();
+        let result = agy::run(&exe).and_then(|bytes| agy::parse(&bytes, time::now_ms()));
+        let ms = start.elapsed().as_millis() as u64;
+        let mut l = store.lock()?;
+        let finished = time::now_ms();
+        l.state.agy_started = None;
+        rep.agy = Some(match result {
+            Ok(samples) => {
+                let new = l.record(&samples)?;
+                l.state.agy_last_ok = Some(finished);
+                l.state.agy_error = None;
+                AgyRun {
+                    ok: true,
+                    new,
+                    ms,
+                    error: None,
+                }
+            }
+            Err(e) => {
+                l.state.agy_last_fail = Some(finished);
+                l.state.agy_error = Some(e.clone());
+                AgyRun {
+                    ok: false,
+                    new: 0,
+                    ms,
+                    error: Some(e),
+                }
+            }
+        });
+        l.save_state()?;
+    }
+    Ok(rep)
+}
