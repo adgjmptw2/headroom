@@ -563,7 +563,9 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: bool, floating: boo
         out.round(all.inset(s.max(1.0)), (t.strip_radius - 1.0).max(0.0) * s, t.shell, 1.0);
     }
     if hover {
-        out.round(all, 5.0 * s, t.tint, 0.10);
+        // the floating card's own corners: no square tint past them
+        let rad = if floating { t.strip_radius } else { 5.0 };
+        out.round(all, rad * s, t.tint, 0.10);
     }
     for item in &layout.items {
         draw::shape(&mut out, item, t, b, s, t.text);

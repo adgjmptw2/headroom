@@ -375,6 +375,11 @@ fn scan(force_agy: bool, as_json: bool) -> Result<(), String> {
             Some(a) => println!(" · agy 실패: {}", a.error.as_deref().unwrap_or("")),
             None => println!(" · agy는 이번에 건너뜀(5분 간격)"),
         }
+        match &rep.opencode {
+            Some(o) if o.ok => println!("OpenCode 새 값 {}개 ({:.1}초)", o.new, o.ms as f64 / 1000.0),
+            Some(o) => println!("OpenCode 실패: {}", o.error.as_deref().unwrap_or("")),
+            None => {}
+        }
     }
     Ok(())
 }

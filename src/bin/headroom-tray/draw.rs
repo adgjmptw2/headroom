@@ -114,6 +114,8 @@ impl Theme {
                 ..base(hex(0xF4F5F7), white, hex(0x14161A))
             },
             (PanelStyle::Rings, true) => Theme {
+                // lighter than the cards, so a choice's track shows on them too
+                seg: hex(0x3A3A3C),
                 seg_on: hex(0x636366),
                 text2: hex(0xEBEBF0),
                 text3: hex(0x98989F),

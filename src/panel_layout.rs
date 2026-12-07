@@ -803,7 +803,9 @@ fn terminal(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
         y += if i == 0 { 9 } else { 18 };
         let n = g.rows.len().max(1) as i32;
         let frame = Rect::new(PAD, y, WIDTH - 2 * PAD, 12 + n * ROW + 8);
-        let (tw, aw) = (mono_w(&g.title), mono_w(&g.age));
+        // a long name is cut so the age and the frame's edge still fit
+        let aw = mono_w(&g.age);
+        let tw = mono_w(&g.title).min((frame.w - 20 - 31 - if aw > 0 { 8 + aw } else { 0 }).max(0));
         let legend = 6 + 13 + 6 + tw + if aw > 0 { 8 + aw } else { 0 } + 6;
         l.items.push(Item::OutlineBox {
             r: frame,
@@ -817,7 +819,7 @@ fn terminal(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
             mono: false,
         });
         l.items.push(text(
-            Rect::new(lx + 19, y - 9, tw.min(frame.w - 60), 18),
+            Rect::new(lx + 19, y - 9, tw, 18),
             &g.title,
             Ink::Primary,
             Font::Body,
@@ -1481,6 +1483,26 @@ mod tests {
         assert_eq!(widget_layout(&[], 36, false, BarStyle::Solid, PanelStyle::Slate).w, 0);
         assert_eq!(widget_height(40), 36);
         assert_eq!(widget_height(30), 26);
+    }
+
+    #[test]
+    fn long_names_stay_inside_every_style() {
+        let mut g = group("Claude · my-very-long-account-name-for-work", 2);
+        g.age = "12시간 전".into();
+        let gs = [g];
+        for style in STYLES {
+            let ui = UiConfig {
+                style,
+                ..UiConfig::default()
+            };
+            let l = layout(&input(&gs, Tab::Usage, &ui));
+            inside(&l, WIDTH);
+            if let Some(Item::OutlineBox { r, gap_x, gap_w }) =
+                l.items.iter().find(|i| matches!(i, Item::OutlineBox { .. }))
+            {
+                assert!(gap_x + gap_w <= r.right() - 10, "the label gap stays inside the frame");
+            }
+        }
     }
 
     #[test]
