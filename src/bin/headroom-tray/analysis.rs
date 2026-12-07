@@ -336,6 +336,9 @@ fn read(store: &Store, cache: &mut Cache, cfg: &mut Option<Config>, closed: impl
             Err(_) => break,
         }
     }
+    if closed() {
+        return None;
+    }
     let cfg = cfg.get_or_insert_with(|| Config::from_text(config::config_path(), None).expect("defaults always load"));
     // another process holds the lock only for a moment; never wait on it past the window's life
     let (latest, state) = loop {
@@ -856,8 +859,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.screen.as_ref().map_or(0, |sc| sc.rows),
                 );
                 let most = n.saturating_sub(rows);
-                let next = (s.first.min(most) as i32 - notches).clamp(0, most as i32) as usize;
-                let changed = next != s.first;
+                let shown = s.first.min(most);
+                let next = (shown as i32 - notches).clamp(0, most as i32) as usize;
+                let changed = next != shown;
                 s.first = next;
                 if changed {
                     // another row is under the pointer now; the next move finds it
