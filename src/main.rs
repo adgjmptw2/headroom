@@ -6,9 +6,11 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
+use headroom::accuracy;
 use headroom::collectors::{self, AgyMode};
 use headroom::config::{self, Config};
 use headroom::model::{FIVE_HOUR, Vendor, WEEKLY};
+use headroom::predict::{self, Confidence, Outlook};
 use headroom::report::{self, AccountView};
 use headroom::setup::{self, Action};
 use headroom::store::Store;
@@ -54,6 +56,17 @@ enum Cmd {
     },
     /// Show config and data paths
     Config,
+    /// How well the forecast did on windows that have already reset
+    Stats {
+        /// Replay stored history and score the forecasts
+        #[arg(long)]
+        accuracy: bool,
+        /// How many days back
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -92,6 +105,11 @@ fn main() -> ExitCode {
                 },
         } => setup_claude(dir, account, apply, undo),
         Cmd::Config => show_config(),
+        Cmd::Stats {
+            accuracy: _,
+            days,
+            json,
+        } => stats(days, json),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -153,9 +171,11 @@ fn status(as_json: bool, offline: bool, refresh: bool) -> Result<(), String> {
         Some(collectors::collect(&cfg, &store, mode).map_err(|e| e.to_string())?)
     };
     let now = time::now_ms();
+    // two days covers the longest lookback (weekly: ~34 h)
+    let history = predict::by_key(&store.read_samples(now - 49 * 3_600_000).map_err(|e| e.to_string())?);
     let views = {
         let l = store.lock().map_err(|e| e.to_string())?;
-        report::build(&cfg, &l.latest, &l.state, now)
+        report::build(&cfg, &l.latest, &l.state, &history, now)
     };
     if as_json {
         let out = json!({ "generated_at": time::iso_ms(now), "accounts": views, "collected": collected });
@@ -191,13 +211,98 @@ fn print_status(views: &[AccountView], now_ms: i64) {
                 Some(r) => format!("초기화 {}", time::local_short(r, now_ms)),
                 None => String::new(),
             };
+            let outlook = w
+                .forecast
+                .as_ref()
+                .map(|f| outlook_text(&f.outlook, f.confidence, now_ms))
+                .unwrap_or_default();
             println!(
-                "  {group}{label:<4} {:>5.1}%   {reset}   ({})",
+                "  {group}{label:<4} {:>5.1}%   {reset}   ({}){outlook}",
                 w.used_percent,
                 time::ago(w.age_s)
             );
         }
     }
+}
+
+/// What the forecast says, in the user's words. Empty when it has nothing to add.
+fn outlook_text(o: &Outlook, c: Confidence, now_ms: i64) -> String {
+    let sure = match c {
+        Confidence::High => "높음",
+        Confidence::Medium => "보통",
+        _ => "낮음",
+    };
+    match o {
+        Outlook::RunsOut { at_ms } => {
+            format!(
+                "   · 이 속도면 {}에 바닥 (신뢰 {sure})",
+                time::local_short(at_ms / 1000, now_ms)
+            )
+        }
+        Outlook::ResetsFirst { projected_at_reset } => {
+            format!("   · 이 속도면 초기화 때 약 {projected_at_reset:.0}% (신뢰 {sure})")
+        }
+        Outlook::Steady { .. } => "   · 변화 없음".to_owned(),
+        Outlook::Exhausted => "   · 다 씀".to_owned(),
+        Outlook::Stale => "   · 최근 기록 없음 — 예측 안 함".to_owned(),
+        Outlook::Unknown | Outlook::ResetPassed => String::new(),
+    }
+}
+
+fn stats(days: i64, as_json: bool) -> Result<(), String> {
+    let now = time::now_ms();
+    let samples = store()
+        .read_samples(now - days * 86_400_000)
+        .map_err(|e| e.to_string())?;
+    let rep = accuracy::replay(&samples, now);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    let pct = (rep.forecasts * 100).checked_div(rep.points).unwrap_or(0);
+    println!(
+        "끝난 창 {}개 (끝을 못 본 창 {}개) · 판단 시점 {}개 중 예측 {}개 ({pct}%)",
+        rep.windows_done, rep.windows_unseen_end, rep.points, rep.forecasts
+    );
+    if rep.rows.is_empty() {
+        println!("아직 채점할 기록이 없습니다. 며칠 쓰면서 쌓이면 다시 보세요.");
+        return Ok(());
+    }
+    println!(
+        "
+{:<8} {:<6} {:>4}  {:<22} {:<22} {:>5} {:>4}",
+        "창", "누가", "시점", "바닥 시각 오차(분)", "초기화 때 오차(%p)", "헛경고", "놓침"
+    );
+    let num = |m: Option<f64>, a: Option<f64>, n: usize| match (m, a) {
+        (Some(m), Some(a)) => format!("{m:.1} / {a:.1} ({n})"),
+        _ => "-".to_owned(),
+    };
+    for r in &rep.rows {
+        let window = match r.window.as_str() {
+            FIVE_HOUR => "5시간".to_owned(),
+            WEEKLY => "주간".to_owned(),
+            w => w.to_owned(),
+        };
+        let by = match r.by.as_str() {
+            "high" => "신뢰 높음",
+            "medium" => "신뢰 보통",
+            "low" => "신뢰 낮음",
+            _ => "단순 평균",
+        };
+        println!(
+            "{window:<8} {by:<6} {:>4}  {:<22} {:<22} {:>5} {:>4}",
+            r.points,
+            num(r.runs_out_median_min, r.runs_out_mean_min, r.runs_out_n),
+            num(r.reset_median_pct, r.reset_mean_pct, r.reset_n),
+            r.false_alarms,
+            r.misses
+        );
+    }
+    println!(
+        "
+오차는 중앙값 / 평균 (개수). '단순 평균'은 창이 시작된 뒤 평균 속도로 같은 시점에 낸 예측입니다."
+    );
+    Ok(())
 }
 
 fn vendor_label(v: Vendor) -> &'static str {

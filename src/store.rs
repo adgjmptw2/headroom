@@ -85,6 +85,37 @@ impl Store {
             _lock: lock,
         })
     }
+
+    /// Every stored reading at or after `since_ms`, oldest first. Day files are append-only, so no lock is needed;
+    /// a half-written last line (another process is appending) is skipped.
+    pub fn read_samples(&self, since_ms: i64) -> io::Result<Vec<Sample>> {
+        let first_day = time::day_of(since_ms);
+        let mut days: Vec<PathBuf> = match fs::read_dir(self.dir.join("samples")) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension().is_some_and(|e| e == "jsonl")
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|d| d.len() == 10 && d >= first_day.as_str())
+                })
+                .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        days.sort();
+        let mut out = Vec::new();
+        for day in days {
+            let text = fs::read_to_string(&day)?;
+            out.extend(
+                text.lines()
+                    .filter_map(|l| serde_json::from_str::<Sample>(l).ok())
+                    .filter(|s| s.t >= since_ms),
+            );
+        }
+        out.sort_by_key(|s| s.t);
+        Ok(out)
+    }
 }
 
 impl Locked<'_> {
@@ -247,6 +278,30 @@ mod tests {
         let newest = l.latest.samples.values().next().unwrap();
         assert_eq!((newest.t, newest.used_percent), (t0 + 80_000, 12.0));
         assert_eq!(lines(tmp.path()), 4);
+    }
+
+    #[test]
+    fn reads_history_across_days_and_skips_a_half_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let day = 86_400_000;
+        let t0 = time::parse_rfc3339_ms("2026-12-05T23:59:00Z").unwrap();
+        let mut l = store.lock().unwrap();
+        l.record(&[s(t0 - 2 * day, 1.0), s(t0, 2.0), s(t0 + 120_000, 3.0)])
+            .unwrap();
+        drop(l);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(tmp.path().join("samples").join("2026-12-06.jsonl"))
+            .unwrap();
+        f.write_all(b"{\"t\":17964").unwrap(); // another process is mid-write
+        let got: Vec<f64> = store
+            .read_samples(t0 - 1_000)
+            .unwrap()
+            .iter()
+            .map(|s| s.used_percent)
+            .collect();
+        assert_eq!(got, [2.0, 3.0]);
     }
 
     #[test]

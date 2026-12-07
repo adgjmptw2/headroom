@@ -1,9 +1,12 @@
 //! What `status` shows: each account on its own, never summed.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::config::{Config, folder_name};
 use crate::model::{Sample, Vendor, window_rank};
+use crate::predict::{self, Forecast};
 use crate::store::{Latest, State};
 use crate::time;
 
@@ -25,6 +28,8 @@ pub struct WindowView {
     pub reset_passed: bool,
     pub stale: bool,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<Forecast>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,7 +45,14 @@ pub struct AccountView {
     pub note: Option<String>,
 }
 
-pub fn build(cfg: &Config, latest: &Latest, state: &State, now_ms: i64) -> Vec<AccountView> {
+/// `history`: recent readings by `Sample::key` (see `predict::by_key`), used for the forecasts.
+pub fn build(
+    cfg: &Config,
+    latest: &Latest,
+    state: &State,
+    history: &BTreeMap<String, Vec<Sample>>,
+    now_ms: i64,
+) -> Vec<AccountView> {
     let mut views: Vec<AccountView> = cfg
         .accounts
         .iter()
@@ -70,7 +82,7 @@ pub fn build(cfg: &Config, latest: &Latest, state: &State, now_ms: i64) -> Vec<A
                 views.len() - 1
             }
         };
-        views[i].windows.push(window_view(s, now_ms));
+        views[i].windows.push(window_view(s, history.get(&s.key()), now_ms));
     }
     for v in &mut views {
         v.windows.sort_by(|a, b| {
@@ -85,8 +97,12 @@ pub fn build(cfg: &Config, latest: &Latest, state: &State, now_ms: i64) -> Vec<A
     views
 }
 
-fn window_view(s: &Sample, now_ms: i64) -> WindowView {
+fn window_view(s: &Sample, history: Option<&Vec<Sample>>, now_ms: i64) -> WindowView {
     let age_s = ((now_ms - s.t) / 1000).max(0);
+    let mut h = history.cloned().unwrap_or_default();
+    if h.iter().all(|x| x.t < s.t) {
+        h.push(s.clone()); // latest.json can be ahead of what was read from the day files
+    }
     WindowView {
         window: s.window.clone(),
         group: s.group.clone(),
@@ -98,6 +114,7 @@ fn window_view(s: &Sample, now_ms: i64) -> WindowView {
         reset_passed: s.resets_at.is_some_and(|r| r * 1000 <= now_ms),
         stale: age_s > STALE_AFTER_S,
         source: s.source.clone(),
+        forecast: predict::forecast(&h, now_ms),
     }
 }
 
@@ -146,7 +163,7 @@ mod tests {
             };
             latest.samples.insert(s.key(), s);
         }
-        let v = build(&cfg, &latest, &State::default(), now);
+        let v = build(&cfg, &latest, &State::default(), &BTreeMap::new(), now);
         let codex: Vec<_> = v.iter().filter(|x| x.vendor == Vendor::Codex).collect();
         assert_eq!(codex.len(), 3, "two configured + one seen only in data");
         let a = codex.iter().find(|x| x.name == "a").unwrap();
@@ -156,5 +173,51 @@ mod tests {
         assert!(codex.iter().any(|x| !x.in_config && x.name == "x"));
         let claude = v.iter().find(|x| x.vendor == Vendor::Claude).unwrap();
         assert!(claude.windows.is_empty() && claude.note.is_some());
+    }
+
+    #[test]
+    fn forecasts_use_only_their_own_account_and_window() {
+        let cfg = Config::from_text(
+            PathBuf::from("a.toml"),
+            Some("[[codex]]\nname = \"fast\"\ndir = \"C:/f\"\n[[codex]]\nname = \"slow\"\ndir = \"C:/s\"\n[agy]\nenabled = false\n"),
+        )
+        .unwrap();
+        let min = 60_000;
+        let now = 1_796_500_000_000;
+        let reset = (now + 200 * min) / 1000;
+        let mut all = Vec::new();
+        for (acc, window, per_5min) in [
+            ("c:\\f", "five_hour", 5.0),
+            ("c:\\s", "five_hour", 0.5),
+            ("c:\\s", "1440m", 1.0),
+        ] {
+            for i in 0..=12 {
+                all.push(Sample {
+                    t: now - (60 - i * 5) * min,
+                    vendor: Vendor::Codex,
+                    account: acc.into(),
+                    window: window.into(),
+                    group: None,
+                    used_percent: 10.0 + per_5min * i as f64,
+                    resets_at: Some(reset),
+                    source: "rollout".into(),
+                });
+            }
+        }
+        let history = predict::by_key(&all);
+        let mut latest = Latest::default();
+        for v in history.values() {
+            let s = v.last().unwrap().clone();
+            latest.samples.insert(s.key(), s);
+        }
+        let views = build(&cfg, &latest, &State::default(), &history, now);
+        let rate = |name: &str, window: &str| {
+            let a = views.iter().find(|v| v.name == name).unwrap();
+            let w = a.windows.iter().find(|w| w.window == window).unwrap();
+            w.forecast.as_ref().unwrap().rate_per_hour.unwrap()
+        };
+        assert!((rate("fast", "five_hour") - 60.0).abs() < 0.5);
+        assert!((rate("slow", "five_hour") - 6.0).abs() < 0.5);
+        assert!((rate("slow", "1440m") - 12.0).abs() < 0.5);
     }
 }
