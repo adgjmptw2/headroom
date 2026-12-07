@@ -32,7 +32,7 @@ fn main() {
 mod app {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::time::{Duration, Instant};
 
@@ -78,10 +78,9 @@ mod app {
         reading: AtomicBool,
         /// "Read now" was clicked while a read was running: do one more, forced, when it ends.
         forced_pending: AtomicBool,
-        /// A view is being computed.
-        showing: AtomicBool,
-        /// A view was asked for while one was being computed (an account was renamed or hidden): make one more.
-        show_pending: AtomicBool,
+        /// The view worker: [`IDLE`], [`RUNNING`], or [`AGAIN`] (asked for while running: an account was renamed or
+        /// hidden after it read the files — make one more).
+        showing: AtomicU8,
         views: Sender<View>,
     }
 
@@ -125,8 +124,7 @@ mod app {
             store: Store::new(paths::data_dir()),
             reading: AtomicBool::new(false),
             forced_pending: AtomicBool::new(false),
-            showing: AtomicBool::new(false),
-            show_pending: AtomicBool::new(false),
+            showing: AtomicU8::new(IDLE),
             views: tx,
         });
         let mut view = tray_view::build(&[], &[], time::now_ms());
@@ -306,21 +304,28 @@ mod app {
         });
     }
 
+    const IDLE: u8 = 0;
+    const RUNNING: u8 = 1;
+    const AGAIN: u8 = 2;
+
     fn start_show(work: &Arc<Work>) {
-        if work.showing.swap(true, Ordering::AcqRel) {
-            // the one running may have read the files before the change: one more after it
-            work.show_pending.store(true, Ordering::Release);
+        // running already: it makes one more when it ends (the swap and its end cannot miss each other)
+        if work.showing.swap(AGAIN, Ordering::AcqRel) != IDLE {
             return;
         }
         let work = work.clone();
         std::thread::spawn(move || {
             loop {
+                work.showing.store(RUNNING, Ordering::Release);
                 let _ = work.views.send(compute(&work.store));
-                if !work.show_pending.swap(false, Ordering::AcqRel) {
+                if work
+                    .showing
+                    .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
                     break;
                 }
             }
-            work.showing.store(false, Ordering::Release);
         });
     }
 

@@ -106,6 +106,7 @@ mod tests {
                     vendor: Vendor::Claude,
                     label: label.into(),
                     scope: scope.clone(),
+                    scopes: Default::default(),
                     seen: 1,
                 },
             );

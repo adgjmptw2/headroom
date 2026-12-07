@@ -93,7 +93,7 @@ pub fn build(
     let places: Vec<String> = views.iter().filter_map(scope_of).collect();
     for vendor in [Vendor::Claude, Vendor::Agy] {
         for (id, m) in people.logins_of(vendor) {
-            if places.contains(&m.scope) {
+            if places.iter().any(|p| m.seen_at(p)) {
                 views.push(view(vendor, id, m.label.clone(), true));
             }
         }
@@ -265,6 +265,7 @@ mod tests {
                     vendor: Vendor::Claude,
                     label: "x…@x.com".into(),
                     scope: claude_scope(folder),
+                    scopes: Default::default(),
                     seen: now,
                 },
             );

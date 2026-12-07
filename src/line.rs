@@ -242,6 +242,7 @@ mod tests {
                     vendor: Vendor::Claude,
                     label: "x".into(),
                     scope: claude_scope("c:\\c"),
+                    scopes: Default::default(),
                     seen: NOW,
                 },
             );

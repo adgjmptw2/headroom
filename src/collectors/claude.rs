@@ -32,7 +32,7 @@ pub fn owner(latest: &Latest, state: &State, scope: &str, samples: &[Sample], cu
     let mut others = state
         .logins
         .iter()
-        .filter(|(_, m)| m.vendor == Vendor::Claude && m.scope == scope)
+        .filter(|(_, m)| m.vendor == Vendor::Claude && m.seen_at(scope))
         .filter_map(|(k, _)| k.split_once('|').map(|(_, id)| id))
         .filter(|id| *id != current && fits(id));
     let one = others.next()?;
@@ -183,6 +183,7 @@ mod tests {
                     vendor: Vendor::Claude,
                     label: "x".into(),
                     scope: scope.into(),
+                    scopes: Default::default(),
                     seen: 0,
                 },
             );

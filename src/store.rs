@@ -4,7 +4,7 @@
 //! - `state.json` — Codex log cursors, agy run times, previous Claude status lines
 //! - `lock` — held while any of the above is read or written (several Claude sessions write at once)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -70,10 +70,20 @@ pub struct LoginMeta {
     pub vendor: Vendor,
     /// The masked email or display name, shown until the user names it.
     pub label: String,
-    /// Where it logs in: `claude|<folder id>` or `agy`.
+    /// Where it logs in: `claude|<folder id>` or `agy` (the last place it was seen).
     pub scope: String,
+    /// Every place it was seen at (one account can be logged in in two Claude folders).
+    #[serde(default)]
+    pub scopes: BTreeSet<String>,
     /// When it was last seen logged in (epoch ms, moved at most every [`SEEN_EVERY_MS`]).
     pub seen: i64,
+}
+
+impl LoginMeta {
+    /// It was seen logged in at `scope`.
+    pub fn seen_at(&self, scope: &str) -> bool {
+        self.scope == scope || self.scopes.contains(scope)
+    }
 }
 
 /// A `.claude.json` when it was last read: its size and change time, and who it said was logged in.
@@ -131,9 +141,9 @@ pub struct State {
 }
 
 impl State {
-    /// Whether any login was seen at `scope` (also one that moved on to another folder since).
+    /// Whether any login was seen at `scope`.
     pub fn has_logins(&self, scope: &str) -> bool {
-        self.active_login.contains_key(scope) || self.logins.values().any(|m| m.scope == scope)
+        self.active_login.contains_key(scope) || self.logins.values().any(|m| m.seen_at(scope))
     }
 }
 
@@ -279,6 +289,7 @@ impl Locked<'_> {
                     m.seen = now;
                     changed = true;
                 }
+                changed |= m.scopes.insert(scope.to_owned());
             }
             None => {
                 self.state.logins.insert(
@@ -287,6 +298,7 @@ impl Locked<'_> {
                         vendor,
                         label: login.label.clone(),
                         scope: scope.to_owned(),
+                        scopes: [scope.to_owned()].into(),
                         seen: now,
                     },
                 );
@@ -454,6 +466,27 @@ mod tests {
         let newest = l.latest.samples.values().next().unwrap();
         assert_eq!((newest.t, newest.used_percent), (t0 + 80_000, 12.0));
         assert_eq!(lines(tmp.path()), 4);
+    }
+
+    #[test]
+    fn one_login_in_two_folders_is_remembered_in_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let mut l = store.lock().unwrap();
+        let a = Login {
+            id: "id:a".into(),
+            label: "a…@x.com".into(),
+        };
+        assert!(l.note_login(Vendor::Claude, "claude|one", &a, "one", 1).unwrap());
+        assert!(l.note_login(Vendor::Claude, "claude|two", &a, "two", 2).unwrap());
+        let m = &l.state.logins["claude|id:a"];
+        assert_eq!(m.scope, "claude|two", "the last place");
+        assert!(m.seen_at("claude|one") && m.seen_at("claude|two"));
+        assert!(l.state.has_logins("claude|one") && !l.state.has_logins("claude|three"));
+        assert!(
+            !l.note_login(Vendor::Claude, "claude|two", &a, "two", 3).unwrap(),
+            "nothing new"
+        );
     }
 
     #[test]
