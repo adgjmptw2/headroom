@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, TimeZone};
 
 use crate::model::{Sample, Vendor, window_rank};
 use crate::predict::{self, Confidence, Forecast, Outlook};
-use crate::store::KEEP_DAYS;
+use crate::store::{KEEP_DAYS, Store};
 
 const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
@@ -70,48 +70,54 @@ impl Point {
     }
 }
 
-/// Every account window's readings, oldest first, kept up to date by adding what is new. Keyed strictly by
-/// `Sample::key`: readings from before logins were told apart stay under their old key and are never shown as a
-/// login's.
+/// Every account window's readings, oldest first, kept up to date by adding what was appended to the day files since
+/// the last read. Keyed strictly by `Sample::key`: readings from before logins were told apart stay under their old key
+/// and are never shown as a login's.
 #[derive(Clone, Debug, Default)]
 pub struct Cache {
     pub series: BTreeMap<String, Vec<Point>>,
-    newest: i64,
+    /// Bytes read so far per day file.
+    cursor: BTreeMap<String, u64>,
 }
 
 impl Cache {
-    /// Where the next read starts: everything kept on the first one, then a little before the newest reading seen
-    /// (several processes append, so a reading can land after a newer one).
-    pub fn read_from(&self, now_ms: i64) -> i64 {
-        let oldest = now_ms - KEEP_MS;
-        if self.newest == 0 {
-            oldest
-        } else {
-            (self.newest - 10 * MIN).max(oldest)
-        }
+    /// Adds what was appended to the store's day files since the last call: every kept day the first time (also the
+    /// day the 30 days start in, whose earlier readings say where the line starts), then only new lines, wherever
+    /// they were written.
+    pub fn read_new(&mut self, store: &Store) -> std::io::Result<()> {
+        let mut cursor = std::mem::take(&mut self.cursor);
+        let r = store.for_each_new_sample(&mut cursor, |s| {
+            self.add(&s);
+        });
+        self.cursor = cursor;
+        r
     }
 
-    /// Adds a reading unless it is in already (same key and time). Whether it was new.
+    /// Adds a reading; one at the same time as a kept one replaces it (the later write wins, as in `latest.json`).
+    /// Whether anything changed.
     pub fn add(&mut self, s: &Sample) -> bool {
         let key = s.key();
         let v = match self.series.get_mut(&key) {
             Some(v) => v,
             None => self.series.entry(key).or_default(),
         };
-        let i = v.partition_point(|p| p.t < s.t);
-        if v.get(i).is_some_and(|p| p.t == s.t) {
-            return false;
+        let p = Point {
+            t: s.t,
+            used: s.used_percent,
+            resets_at: s.resets_at,
+        };
+        let i = v.partition_point(|q| q.t < s.t);
+        match v.get_mut(i) {
+            Some(q) if q.t == s.t => {
+                let changed = *q != p;
+                *q = p;
+                changed
+            }
+            _ => {
+                v.insert(i, p);
+                true
+            }
         }
-        v.insert(
-            i,
-            Point {
-                t: s.t,
-                used: s.used_percent,
-                resets_at: s.resets_at,
-            },
-        );
-        self.newest = self.newest.max(s.t);
-        true
     }
 
     /// Drops readings older than kept, except the last one before (the value the line starts from).
@@ -262,7 +268,11 @@ impl Frame {
 
     /// The time at `x`.
     pub fn t_at(&self, x: f64, x0: f64, w: f64) -> i64 {
-        self.t0 + ((x - x0) / w * (self.t1 - self.t0) as f64).round() as i64
+        if w <= 0.0 {
+            return self.t0;
+        }
+        self.t0
+            .saturating_add(((x - x0) / w * (self.t1 - self.t0) as f64).round() as i64)
     }
 }
 
@@ -478,6 +488,35 @@ mod tests {
     }
 
     #[test]
+    fn readings_written_late_into_an_older_day_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let s = |t: i64, used: f64| Sample {
+            t,
+            vendor: Vendor::Codex,
+            account: "c:\\codex".into(),
+            window: "five_hour".into(),
+            group: None,
+            used_percent: used,
+            resets_at: None,
+            source: "rollout".into(),
+        };
+        let now = T + DAY;
+        store.lock().unwrap().record(&[s(now - 5 * MIN, 30.0)]).unwrap();
+        let mut c = Cache::default();
+        c.read_new(&store).unwrap();
+        assert_eq!(c.series.values().map(Vec::len).sum::<usize>(), 1);
+        // a scan of an old Codex log files a reading from yesterday, after today's
+        store.lock().unwrap().record(&[s(now - DAY + HOUR, 10.0)]).unwrap();
+        c.read_new(&store).unwrap();
+        let v = &c.series["codex|c:\\codex||five_hour"];
+        assert_eq!(v.iter().map(|p| p.used).collect::<Vec<_>>(), [10.0, 30.0]);
+        // nothing new: nothing read
+        c.read_new(&store).unwrap();
+        assert_eq!(c.series["codex|c:\\codex||five_hour"].len(), 2);
+    }
+
+    #[test]
     fn the_cache_adds_only_new_readings_and_keeps_where_the_line_starts() {
         let s = |t: i64, used: f64| Sample {
             t,
@@ -490,13 +529,14 @@ mod tests {
             source: "statusline".into(),
         };
         let mut c = Cache::default();
-        assert_eq!(c.read_from(T), T - KEEP_MS);
         assert!(c.add(&s(T, 1.0)));
         assert!(!c.add(&s(T, 1.0)), "the same reading twice");
         assert!(c.add(&s(T - MIN, 0.5)), "out of order");
-        assert_eq!(c.read_from(T), T - 10 * MIN);
         let v = &c.series["claude|id:a||five_hour"];
         assert!(v[0].t < v[1].t);
+        // the same time again with another value: the later write wins
+        assert!(c.add(&s(T, 3.0)));
+        assert_eq!(c.series["claude|id:a||five_hour"][1].used, 3.0);
         c.add(&s(T - KEEP_MS - DAY, 9.0));
         c.add(&s(T - KEEP_MS - 2 * DAY, 8.0));
         c.prune(T);

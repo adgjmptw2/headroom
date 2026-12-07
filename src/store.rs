@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -169,13 +169,31 @@ impl Store {
     }
 
     pub fn lock(&self) -> io::Result<Locked<'_>> {
+        let lock = self.lock_file()?;
+        lock.lock()?;
+        self.locked(lock)
+    }
+
+    /// Like [`Store::lock`], but `None` at once when another process holds the lock.
+    pub fn try_lock(&self) -> io::Result<Option<Locked<'_>>> {
+        let lock = self.lock_file()?;
+        match lock.try_lock() {
+            Ok(()) => self.locked(lock).map(Some),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    fn lock_file(&self) -> io::Result<File> {
         fs::create_dir_all(self.dir.join("samples"))?;
-        let lock = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir.join("lock"))?;
-        lock.lock()?;
+            .open(self.dir.join("lock"))
+    }
+
+    fn locked(&self, lock: File) -> io::Result<Locked<'_>> {
         let mut latest: Latest = read_json(&self.dir.join("latest.json"))?;
         latest.samples.retain(|_, s| s.sane());
         Ok(Locked {
@@ -198,22 +216,7 @@ impl Store {
     /// Calls `f` with every stored reading at or after `since_ms`, a day file at a time (in file order within a day):
     /// only one day is in memory at once. A day file removed meanwhile (pruned) is skipped.
     pub fn for_each_sample(&self, since_ms: i64, mut f: impl FnMut(Sample)) -> io::Result<()> {
-        let first_day = time::day_of(since_ms);
-        let mut days: Vec<PathBuf> = match fs::read_dir(self.dir.join("samples")) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.extension().is_some_and(|e| e == "jsonl")
-                        && p.file_stem()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|d| d.len() == 10 && d >= first_day.as_str())
-                })
-                .collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        days.sort();
-        for day in days {
+        for day in self.day_files(since_ms)? {
             // Bytes, line by line: a half-written line may end inside a multi-byte character.
             let bytes = match fs::read(&day) {
                 Ok(b) => b,
@@ -227,6 +230,67 @@ impl Store {
                 .for_each(&mut f);
         }
         Ok(())
+    }
+
+    /// Calls `f` with every reading appended to the day files since the last call with this `cursor` (bytes read per
+    /// file), oldest day first. Readings are filed by the day they were taken, so one written late lands in an older
+    /// day's file: going by position, not by time, finds it. A half-written last line waits for the next call; a
+    /// file that shrank (replaced) is read again from its start.
+    pub fn for_each_new_sample(&self, cursor: &mut BTreeMap<String, u64>, mut f: impl FnMut(Sample)) -> io::Result<()> {
+        let days = self.day_files(0)?;
+        let names: BTreeSet<String> = days
+            .iter()
+            .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        cursor.retain(|k, _| names.contains(k));
+        for day in days {
+            let Some(name) = day.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let mut file = match File::open(&day) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let len = file.metadata()?.len();
+            let from = cursor.get(&name).copied().filter(|c| *c <= len).unwrap_or(0);
+            if from == len {
+                continue;
+            }
+            file.seek(io::SeekFrom::Start(from))?;
+            let mut bytes = Vec::with_capacity((len - from) as usize);
+            file.read_to_end(&mut bytes)?;
+            let Some(end) = bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
+                continue;
+            };
+            bytes[..end]
+                .split(|&b| b == b'\n')
+                .filter_map(|l| serde_json::from_slice::<Sample>(l).ok())
+                .filter(Sample::sane)
+                .for_each(&mut f);
+            cursor.insert(name, from + end as u64);
+        }
+        Ok(())
+    }
+
+    /// The day files from `since_ms`'s day on, oldest first.
+    fn day_files(&self, since_ms: i64) -> io::Result<Vec<PathBuf>> {
+        let first_day = time::day_of(since_ms);
+        let mut days: Vec<PathBuf> = match fs::read_dir(self.dir.join("samples")) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension().is_some_and(|e| e == "jsonl")
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|d| d.len() == 10 && d >= first_day.as_str())
+                })
+                .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        days.sort();
+        Ok(days)
     }
 }
 

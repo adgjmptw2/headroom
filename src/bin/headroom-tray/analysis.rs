@@ -30,8 +30,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW,
     RegisterClassExW, SIZE_MINIMIZED, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
-    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::draw::{self, Box2, Canvas, Font, Theme};
@@ -68,6 +69,8 @@ struct State {
     size: (i32, i32),
     data: Option<Data>,
     pick: Pick,
+    /// The first account the list shows (the wheel scrolls it).
+    first: usize,
     /// The last layout drawn: what a click or the pointer is over.
     screen: Option<Screen>,
     /// The pointer, client pixels, while it is over the window.
@@ -127,7 +130,7 @@ fn show(ui: &UiConfig, activate: bool) {
         // SAFETY: our own window.
         unsafe {
             if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, if busy { SW_SHOWNOACTIVATE } else { SW_RESTORE });
             }
             if !busy {
                 SetForegroundWindow(hwnd);
@@ -201,6 +204,7 @@ fn show(ui: &UiConfig, activate: bool) {
             size: (0, 0),
             data: None,
             pick: Pick::default(),
+            first: 0,
             screen: None,
             pointer: None,
             hover: None,
@@ -292,10 +296,13 @@ fn worker(hwnd: HWND) -> (Sender<()>, Receiver<Data>) {
     std::thread::spawn(move || {
         let store = Store::new(paths::data_dir());
         let mut cache = Cache::default();
+        let mut cfg: Option<Config> = None;
         while asks.recv().is_ok() {
             // several asks while reading: one read
             while asks.try_recv().is_ok() {}
-            let Some(data) = read(&store, &mut cache) else {
+            // the window closed while the store was busy: stop waiting
+            let closed = || matches!(asks.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            let Some(data) = read(&store, &mut cache, &mut cfg, closed) else {
                 continue;
             };
             if tx.send(data).is_err() {
@@ -308,26 +315,31 @@ fn worker(hwnd: HWND) -> (Sender<()>, Receiver<Data>) {
     (ask, news)
 }
 
-/// The accounts as the panel shows them, with their readings. `None` when the store cannot be read right now (the old
-/// readings stay up).
-fn read(store: &Store, cache: &mut Cache) -> Option<Data> {
+/// The accounts as the panel shows them, with their readings. `None` when the store cannot be read right now or the
+/// window closed meanwhile (the old readings stay up). `cfg`: the last settings that loaded, kept for when the file
+/// cannot be read for a moment (defaults would show hidden accounts again).
+fn read(store: &Store, cache: &mut Cache, cfg: &mut Option<Config>, closed: impl Fn() -> bool) -> Option<Data> {
     let now = time::now_ms();
-    let cfg = Config::load()
-        .unwrap_or_else(|_| Config::from_text(config::config_path(), None).expect("defaults always load"));
-    let (latest, state) = {
-        let l = store.lock().ok()?;
-        (l.latest.clone(), l.state.clone())
+    if let Ok(c) = Config::load() {
+        *cfg = Some(c);
+    }
+    let cfg = cfg.get_or_insert_with(|| Config::from_text(config::config_path(), None).expect("defaults always load"));
+    // another process holds the lock only for a moment; never wait on it past the window's life
+    let (latest, state) = loop {
+        if let Some(l) = store.try_lock().ok()? {
+            break (l.latest.clone(), l.state.clone());
+        }
+        if closed() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    store
-        .for_each_sample(cache.read_from(now), |s| {
-            cache.add(&s);
-        })
-        .ok()?;
+    cache.read_new(store).ok()?;
     for s in latest.samples.values() {
         cache.add(s);
     }
     cache.prune(now);
-    let views = report::build(&cfg, &latest, &state, &BTreeMap::new(), now);
+    let views = report::build(cfg, &latest, &state, &BTreeMap::new(), now);
     Some(Data {
         entries: analysis_layout::entries(&views, cache, now),
     })
@@ -432,6 +444,7 @@ impl State {
                 chosen,
                 loading: self.data.is_none(),
                 now,
+                first: self.first,
             },
         );
         let c = self.canvas.as_mut()?;
@@ -817,6 +830,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        // the wheel scrolls the account list when it is longer than the window
+        WM_MOUSEWHEEL => {
+            let notches = i32::from(((wp >> 16) & 0xFFFF) as u16 as i16) / 120;
+            let changed = with(|s| {
+                let (n, rows) = (
+                    s.data.as_ref().map_or(0, |d| d.entries.len()),
+                    s.screen.as_ref().map_or(0, |sc| sc.rows),
+                );
+                let most = n.saturating_sub(rows);
+                let next = (s.first as i32 - notches).clamp(0, most as i32) as usize;
+                let changed = next != s.first;
+                s.first = next;
+                changed
+            });
+            if changed == Some(true) {
+                invalidate(hwnd);
+            }
+            0
+        }
         WM_KEYDOWN if wp == usize::from(VK_ESCAPE) => {
             // SAFETY: our own window; its WM_NCDESTROY drops the state.
             unsafe { DestroyWindow(hwnd) };
@@ -943,6 +975,7 @@ mod tests {
                     size: (w, h),
                     data: Some(Data { entries: entries(now) }),
                     pick: Pick::default(),
+                    first: 0,
                     screen: None,
                     pointer: Some((w * 2 / 3, h * 3 / 4)),
                     hover: Some(Hit::Span(Span::Week)),

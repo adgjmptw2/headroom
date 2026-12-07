@@ -3,6 +3,7 @@
 //! tested without a screen.
 
 use crate::chart::{self, Cache, Point, Span};
+use crate::identity::mask_email;
 use crate::line::tool_label;
 use crate::model::{FIVE_HOUR, MONTHLY, Vendor, WEEKLY, window_rank};
 use crate::panel_layout::{Align, Font, Hit, Ink, Item, Layout, Rect, Surface};
@@ -42,9 +43,20 @@ pub fn entries(views: &[AccountView], cache: &Cache, now_ms: i64) -> Vec<Entry> 
         for w in &v.windows {
             let group = w.group.as_deref().unwrap_or("");
             let key = format!("{}|{}|{group}|{}", v.vendor.as_str(), v.id, w.window);
-            let Some(points) = cache.series.get(&key).filter(|p| !p.is_empty()) else {
+            // a reading taken after its own window reset (an idle session) says nothing about any window now
+            let points: Vec<Point> = cache
+                .series
+                .get(&key)
+                .map(|v| {
+                    v.iter()
+                        .filter(|p| p.resets_at.is_none_or(|r| r * 1000 > p.t))
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if points.is_empty() {
                 continue;
-            };
+            }
             let i = match out[first..].iter().position(|e| e.group == w.group) {
                 Some(i) => first + i,
                 None => {
@@ -59,10 +71,11 @@ pub fn entries(views: &[AccountView], cache: &Cache, now_ms: i64) -> Vec<Entry> 
                     out.len() - 1
                 }
             };
+            let forecast = chart::forecast(&points, v.vendor, &w.window, now_ms);
             out[i].series.push(Series {
                 window: w.window.clone(),
-                points: points.clone(),
-                forecast: chart::forecast(points, v.vendor, &w.window, now_ms),
+                points,
+                forecast,
             });
         }
         // two groups with the same short name keep the tool's own names, as in the panel
@@ -77,7 +90,13 @@ pub fn entries(views: &[AccountView], cache: &Cache, now_ms: i64) -> Vec<Entry> 
                 };
             }
             if many {
-                e.title = format!("{} · {}", e.title, v.name);
+                // a folder can be named after an address: never shown whole
+                let name = if v.name.contains('@') {
+                    mask_email(&v.name)
+                } else {
+                    v.name.clone()
+                };
+                e.title = format!("{} · {name}", e.title);
             }
             e.series.sort_by_key(|s| window_rank(&s.window));
         }
@@ -192,7 +211,8 @@ pub fn kpis(s: &Series, now: i64) -> [Kpi; 4] {
     let last = s.points.last();
     let passed = last.is_some_and(|p| p.resets_at.is_some_and(|r| r * 1000 <= now));
     let used = used_now(s, now);
-    let f = s.forecast.as_ref();
+    // a forecast made before the window reset is about the old window
+    let f = s.forecast.as_ref().filter(|_| !passed);
     let look_h = (predict::lookback_ms(&s.window) + 30 * 60_000) / 3_600_000;
     let (ahead, ahead_ink) = match f.map(|f| &f.outlook) {
         Some(Outlook::RunsOut { at_ms }) => (
@@ -205,7 +225,9 @@ pub fn kpis(s: &Series, now: i64) -> [Kpi; 4] {
         Some(Outlook::Exhausted) => ("다 씀".to_owned(), Ink::Level(Level::Danger)),
         Some(Outlook::ResetPassed) => ("초기화됨".to_owned(), Ink::Primary),
         Some(Outlook::Stale) => ("최근 기록 없음".to_owned(), Ink::Tertiary),
-        Some(Outlook::Unknown) | None => ("기록 부족".to_owned(), Ink::Tertiary),
+        Some(Outlook::Unknown) => ("기록 부족".to_owned(), Ink::Tertiary),
+        None if passed => ("초기화됨".to_owned(), Ink::Primary),
+        None => ("기록 부족".to_owned(), Ink::Tertiary),
     };
     let sure = match f.map(|f| f.confidence) {
         Some(Confidence::High) => "신뢰 높음",
@@ -268,12 +290,18 @@ pub struct Input<'a> {
     /// Nothing read yet.
     pub loading: bool,
     pub now: i64,
+    /// The first account the list shows (scrolled down).
+    pub first: usize,
 }
 
 /// The window's controls and text, and the box the chart is drawn in (its labels go around it).
 pub struct Screen {
     pub layout: Layout,
     pub plot: Option<Rect>,
+    /// How many accounts the list has room for.
+    pub rows: usize,
+    /// The list's right edge (the wheel scrolls the list left of it).
+    pub side: i32,
 }
 
 /// The smallest window content, 96-DPI pixels.
@@ -308,12 +336,16 @@ pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
     let (w, h) = (w.max(MIN_W), h.max(MIN_H));
     let mut l = Layout::new(w, h);
     let side = if w >= 800 { 210 } else { 176 };
+    // full rows while they fit, else one line each; more than that scroll
+    let n = input.entries.len() as i32;
+    let room = h - 20;
+    let full = n * (ROW + 4) <= room;
+    let (rh, gap) = if full { (ROW, 4) } else { (32, 2) };
+    let rows = ((room + gap) / (rh + gap)).max(1) as usize;
+    let first = input.first.min(input.entries.len().saturating_sub(rows));
     let mut y = 12;
-    for (i, e) in input.entries.iter().enumerate() {
-        if y + ROW > h - 8 {
-            break;
-        }
-        let r = Rect::new(8, y, side - 8, ROW);
+    for (i, e) in input.entries.iter().enumerate().skip(first).take(rows) {
+        let r = Rect::new(8, y, side - 8, rh);
         let active = input.chosen.is_some_and(|c| c.entry == i);
         l.items.push(Item::Row {
             r,
@@ -322,26 +354,29 @@ pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
         });
         l.hits.push((r, Hit::Entry(i)));
         l.items.push(Item::Logo {
-            r: Rect::new(18, y + 14, 18, 18),
+            r: Rect::new(18, y + (rh - 18) / 2, 18, 18),
             vendor: e.vendor,
             mono: false,
         });
         let font = if active { Font::Heading } else { Font::Body };
+        let title_y = if full { y + 6 } else { y + (rh - 18) / 2 };
         l.items.push(text(
-            Rect::new(44, y + 6, side - 50, 18),
+            Rect::new(44, title_y, side - 50, 18),
             &e.title,
             Ink::Primary,
             font,
             Align::Left,
         ));
-        l.items.push(text(
-            Rect::new(44, y + 25, side - 50, 15),
-            &summary(e, input.now),
-            Ink::Tertiary,
-            Font::Small,
-            Align::Left,
-        ));
-        y += ROW + 4;
+        if full {
+            l.items.push(text(
+                Rect::new(44, y + 25, side - 50, 15),
+                &summary(e, input.now),
+                Ink::Tertiary,
+                Font::Small,
+                Align::Left,
+            ));
+        }
+        y += rh + gap;
     }
     let (x0, x1) = (side + 12, w - 16);
     let chosen = input
@@ -360,7 +395,12 @@ pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
             Font::Body,
             Align::Center,
         ));
-        return Screen { layout: l, plot: None };
+        return Screen {
+            layout: l,
+            plot: None,
+            rows,
+            side,
+        };
     };
     let e = &input.entries[c.entry];
     let s = &e.series[c.series];
@@ -412,6 +452,8 @@ pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
     Screen {
         layout: l,
         plot: Some(plot),
+        rows,
+        side,
     }
 }
 
@@ -645,11 +687,7 @@ mod tests {
             .collect();
         let t = std::time::Instant::now();
         let mut cache = Cache::default();
-        store
-            .for_each_sample(cache.read_from(now), |s| {
-                cache.add(&s);
-            })
-            .unwrap();
+        cache.read_new(&store).unwrap();
         let read = t.elapsed();
         let e = entries(&views, &cache, now);
         let all = t.elapsed();
@@ -663,12 +701,83 @@ mod tests {
         assert!(!e.is_empty());
         // then a minute later only the newest day is read again
         let t = std::time::Instant::now();
-        store
-            .for_each_sample(cache.read_from(now), |s| {
-                cache.add(&s);
-            })
-            .unwrap();
+        cache.read_new(&store).unwrap();
         println!("refresh {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn a_long_list_shrinks_then_scrolls_and_every_account_can_be_reached() {
+        let one = sample_entries().remove(2);
+        let many: Vec<Entry> = (0..20)
+            .map(|i| Entry {
+                id: format!("c{i}"),
+                ..one.clone()
+            })
+            .collect();
+        let at = |first| {
+            layout(
+                MIN_W,
+                MIN_H,
+                &Input {
+                    entries: &many,
+                    chosen: Pick::default().resolve(&many),
+                    loading: false,
+                    now: T,
+                    first,
+                },
+            )
+        };
+        let top = at(0);
+        assert!(top.rows >= 12, "{}", top.rows);
+        let mut reached: Vec<usize> = Vec::new();
+        for first in 0..many.len() {
+            let s = at(first);
+            for (r, h) in &s.layout.hits {
+                if let Hit::Entry(i) = h {
+                    assert!(r.bottom() <= MIN_H, "row {i} below the window");
+                    reached.push(*i);
+                }
+            }
+        }
+        reached.sort_unstable();
+        reached.dedup();
+        assert_eq!(reached.len(), many.len());
+    }
+
+    #[test]
+    fn readings_of_an_ended_window_and_raw_addresses_are_left_out() {
+        let views = [
+            view(Vendor::Codex, "c:\\a", "a", &[("five_hour", None)], false),
+            view(
+                Vendor::Codex,
+                "c:\\me@example.com",
+                "me@example.com",
+                &[("five_hour", None)],
+                false,
+            ),
+        ];
+        let mut c = cache(&[
+            (Vendor::Codex, "c:\\a", None, "five_hour", 10.0),
+            (Vendor::Codex, "c:\\me@example.com", None, "five_hour", 10.0),
+        ]);
+        // an idle session reports the old window after it reset
+        c.add(&Sample {
+            t: T,
+            vendor: Vendor::Codex,
+            account: "c:\\a".into(),
+            window: "five_hour".into(),
+            group: None,
+            used_percent: 80.0,
+            resets_at: Some(T / 1000 - 60),
+            source: "rollout".into(),
+        });
+        let e = entries(&views, &c, T);
+        assert!(e[0].series[0].points.iter().all(|p| p.used != 80.0));
+        assert!(
+            e.iter().all(|e| !e.title.contains("me@example.com")),
+            "{:?}",
+            e[1].title
+        );
     }
 
     #[test]
@@ -684,6 +793,7 @@ mod tests {
                     chosen,
                     loading: false,
                     now: T,
+                    first: 0,
                 },
             );
             for item in &s.layout.items {
@@ -717,6 +827,7 @@ mod tests {
                 chosen: None,
                 loading: true,
                 now: T,
+                first: 0,
             },
         );
         assert!(empty.plot.is_none());

@@ -162,6 +162,8 @@ mod app {
             if e.id.0 == QUIT {
                 // SAFETY: posts WM_QUIT to the calling (tray) thread's queue.
                 unsafe { PostQuitMessage(0) };
+            } else if e.id.0 == ANALYSIS && crate::dialog::is_open() {
+                // chosen while a name dialog is open: not acted on when it closes
             } else {
                 let _ = menu_tx.send(e.id.0.clone());
             }
@@ -181,7 +183,7 @@ mod app {
                 if id == REFRESH {
                     start_read(&work, AgyMode::Force);
                     read = Instant::now();
-                } else if id == ANALYSIS && !crate::dialog::is_open() {
+                } else if id == ANALYSIS {
                     crate::analysis::open(&ui);
                 }
             }
