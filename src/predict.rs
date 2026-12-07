@@ -207,7 +207,8 @@ fn binned(history: &[Sample], last: &Sample, look: i64, bin: i64) -> Vec<(i64, f
         .iter()
         .filter(|s| s.t <= last.t && s.t >= last.t - look && same_window(s, last))
     {
-        let b = (last.t - s.t) / bin;
+        // a reading exactly at the lookback edge belongs to the oldest bin, not a bin of its own
+        let b = ((last.t - s.t) / bin).min((look - 1) / bin);
         let e = by_bin.entry(b).or_insert((s.t, s.used_percent));
         if s.t >= e.0 {
             *e = (s.t, s.used_percent);
@@ -218,15 +219,17 @@ fn binned(history: &[Sample], last: &Sample, look: i64, bin: i64) -> Vec<(i64, f
     v
 }
 
-/// First and second half of the lookback move at a similar pace (within a factor of 2).
+/// First and second half of the lookback move at a similar pace (within a factor of 2). The halves share the point
+/// at the middle, so a jump between them shows up in the second half.
 fn stable(pts: &[(i64, f64)]) -> bool {
     let mid = (pts[0].0 + pts[pts.len() - 1].0) / 2;
-    let (a, b): (Vec<_>, Vec<_>) = pts.iter().partition(|p| p.0 <= mid);
-    let rate = |h: &[&(i64, f64)]| {
+    let k = pts.partition_point(|p| p.0 <= mid);
+    let (a, b) = (&pts[..k], &pts[k.saturating_sub(1)..]);
+    let rate = |h: &[(i64, f64)]| {
         let (f, l) = (h.first()?, h.last()?);
         (l.0 > f.0).then(|| (l.1 - f.1).max(0.0) / (l.0 - f.0) as f64)
     };
-    match (rate(&a), rate(&b)) {
+    match (rate(a), rate(b)) {
         (Some(x), Some(y)) => {
             let (lo, hi) = if x < y { (x, y) } else { (y, x) };
             hi <= 0.0 || lo / hi >= 0.5
@@ -306,6 +309,26 @@ mod tests {
         assert!((runs_out(&f) - (now + 40 * MIN)).abs() < 2_000);
         assert_eq!(f.confidence, Confidence::High);
         assert!((f.rate_per_hour.unwrap() - 60.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn one_step_in_the_middle_is_not_high_confidence() {
+        let reset = T0 + 4 * HOUR;
+        let h: Vec<_> = (0..=12)
+            .map(|i| s(T0 + i * 5 * MIN, if i <= 6 { 10.0 } else { 40.0 }, reset))
+            .collect();
+        assert_eq!(forecast(&h, T0 + 60 * MIN).unwrap().confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn readings_at_the_lookback_edge_share_a_bin() {
+        let reset = T0 + 4 * HOUR;
+        let h = [
+            s(T0, 10.0, reset),
+            s(T0 + 1, 10.0, reset),
+            s(T0 + 60 * MIN, 40.0, reset),
+        ];
+        assert_eq!(forecast(&h, T0 + 60 * MIN).unwrap().bins, 2);
     }
 
     #[test]

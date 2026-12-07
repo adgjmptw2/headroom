@@ -84,7 +84,12 @@ struct Truth {
 }
 
 impl Score {
+    /// A window whose end was not seen cannot be scored at all, so it does not count as a point either (it would
+    /// dilute false alarms and misses). It still counts toward coverage in [`Report`].
     fn add(&mut self, said: Said, truth: &Truth) {
+        if !truth.end_seen {
+            return;
+        }
         self.points += 1;
         match said {
             Said::RunsOut(at) => match truth.hit_t {
@@ -107,35 +112,38 @@ impl Score {
 pub fn replay(samples: &[Sample], now_ms: i64) -> Report {
     let mut rep = Report::default();
     let mut scores: BTreeMap<(u64, String, u8), Score> = BTreeMap::new();
-    for hist in predict::by_key(samples).values() {
+    // A reading without a reset time cannot be placed in a window (and gets no forecast anyway).
+    let known: Vec<Sample> = samples.iter().filter(|s| s.resets_at.is_some()).cloned().collect();
+    for hist in predict::by_key(&known).values() {
         for inst in split_windows(hist) {
-            let last = inst[inst.len() - 1];
-            let Some(reset_ms) = last.resets_at.map(|r| r * 1000) else {
-                continue;
-            };
+            let reset_ms = inst[inst.len() - 1].resets_at.unwrap_or(i64::MAX / 1000) * 1000;
             if reset_ms > now_ms {
                 continue; // still running
             }
+            // Only what could be seen before the reset counts as this window's truth.
+            let owned: Vec<Sample> = inst.iter().filter(|s| s.t <= reset_ms).map(|s| (*s).clone()).collect();
+            let Some(last) = owned.last() else {
+                continue;
+            };
             rep.windows_done += 1;
             let w = last.window.as_str();
-            let hit = inst.iter().position(|s| s.used_percent >= FULL);
+            let hit = owned.iter().position(|s| s.used_percent >= FULL);
             let truth = Truth {
-                hit_t: hit.map(|i| inst[i].t),
-                hit_timed: hit.is_some_and(|i| i > 0 && inst[i].t - inst[i - 1].t <= STALE_AFTER_MS),
+                hit_t: hit.map(|i| owned[i].t),
+                hit_timed: hit.is_some_and(|i| i > 0 && owned[i].t - owned[i - 1].t <= STALE_AFTER_MS),
                 end_seen: hit.is_some() || reset_ms - last.t <= end_tolerance_ms(w),
                 final_used: last.used_percent,
             };
             if !truth.end_seen {
                 rep.windows_unseen_end += 1;
             }
-            let owned: Vec<Sample> = inst.iter().map(|s| (*s).clone()).collect();
-            let window_start = reset_ms - predict::window_ms(w);
-            let mut g = inst[0].t + grid_ms(w);
-            while g < reset_ms - ENDGAME_MS {
-                let upto = &owned[..owned.partition_point(|s| s.t <= g)];
+            // From the first reading, so a point with too little to go on counts against coverage.
+            let mut g = owned[0].t;
+            while g <= reset_ms - ENDGAME_MS {
                 if truth.hit_t.is_some_and(|h| h <= g) {
                     break;
                 }
+                let upto = &owned[..owned.partition_point(|s| s.t <= g)];
                 let seen = &upto[upto.len() - 1];
                 if seen.used_percent >= ENDGAME_PCT {
                     g += grid_ms(w);
@@ -157,20 +165,7 @@ pub fn replay(samples: &[Sample], now_ms: i64) -> Report {
                         .entry((rank, w.to_owned(), conf_order(f.confidence)))
                         .or_default()
                         .add(said, &truth);
-                    // the naive baseline on the same point: average pace since the window started
-                    let elapsed = g - window_start;
-                    if elapsed > 0 {
-                        let rate = seen.used_percent / elapsed as f64;
-                        let base = if rate <= 0.0 {
-                            Said::AtReset(seen.used_percent)
-                        } else {
-                            let at = g + ((100.0 - seen.used_percent) / rate) as i64;
-                            if at >= reset_ms {
-                                Said::AtReset((seen.used_percent + rate * (reset_ms - g) as f64).min(100.0))
-                            } else {
-                                Said::RunsOut(at)
-                            }
-                        };
+                    if let Some(base) = baseline(seen, g) {
                         scores.entry((rank, w.to_owned(), 9)).or_default().add(base, &truth);
                     }
                 }
@@ -201,6 +196,27 @@ pub fn replay(samples: &[Sample], now_ms: i64) -> Report {
     rep
 }
 
+/// The naive forecast at `now` from what was known then: average pace since the window started, using the reset
+/// time the reading itself reported.
+fn baseline(seen: &Sample, now: i64) -> Option<Said> {
+    let reset = seen.resets_at? * 1000;
+    let elapsed = now - (reset - predict::window_ms(&seen.window));
+    if elapsed <= 0 {
+        return None;
+    }
+    let rate = seen.used_percent / elapsed as f64;
+    if rate <= 0.0 {
+        return Some(Said::AtReset(seen.used_percent));
+    }
+    // compared in f64 first: a tiny rate gives a huge time that must not be cast and added
+    let rem = (100.0 - seen.used_percent) / rate;
+    Some(if rem >= (reset - now) as f64 {
+        Said::AtReset((seen.used_percent + rate * (reset - now) as f64).min(100.0))
+    } else {
+        Said::RunsOut(now + rem as i64)
+    })
+}
+
 /// High first, baseline last.
 fn conf_order(c: Confidence) -> u8 {
     match c {
@@ -215,7 +231,8 @@ fn split_windows(hist: &[Sample]) -> Vec<Vec<&Sample>> {
     let mut out: Vec<Vec<&Sample>> = Vec::new();
     for s in hist {
         match out.last_mut() {
-            Some(cur) if predict::same_window(cur[cur.len() - 1], s) => cur.push(s),
+            // compared with the window's first reading, so small drifts do not chain into a different window
+            Some(cur) if predict::same_window(cur[0], s) => cur.push(s),
             _ => out.push(vec![s]),
         }
     }
@@ -298,6 +315,40 @@ mod tests {
                 .iter()
                 .all(|r| r.false_alarms == 0 && r.reset_n == 0 && r.runs_out_n == 0)
         );
+    }
+
+    #[test]
+    fn coverage_counts_the_first_point_and_late_readings_do_not_fake_an_end() {
+        let noon = T0 + 300 * MIN;
+        let h = [s("d", noon - 30 * MIN, 20.0, noon), s("d", noon - 15 * MIN, 20.0, noon)];
+        let rep = replay(&h, noon + MIN);
+        assert_eq!(
+            (rep.points, rep.forecasts),
+            (2, 1),
+            "first point has too little to go on"
+        );
+        // a reading after the reset that still carries the old reset time is not "seeing the end"
+        let late = [
+            s("e", noon - 120 * MIN, 20.0, noon),
+            s("e", noon - 105 * MIN, 20.0, noon),
+            s("e", noon + 60 * MIN, 20.0, noon),
+        ];
+        let rep = replay(&late, noon + 90 * MIN);
+        assert_eq!(rep.windows_unseen_end, 1);
+        assert!(rep.rows.iter().all(|r| r.reset_n == 0));
+    }
+
+    #[test]
+    fn readings_without_a_reset_time_are_left_out() {
+        let noon = T0 + 300 * MIN;
+        let mut odd = s("f", noon - 100 * MIN, 21.0, noon);
+        odd.resets_at = None;
+        let h = [
+            s("f", noon - 120 * MIN, 20.0, noon),
+            odd,
+            s("f", noon - 20 * MIN, 100.0, noon),
+        ];
+        assert_eq!(replay(&h, noon + MIN).windows_done, 1);
     }
 
     #[test]

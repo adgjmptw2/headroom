@@ -61,9 +61,9 @@ enum Cmd {
         /// Replay stored history and score the forecasts
         #[arg(long)]
         accuracy: bool,
-        /// How many days back
-        #[arg(long, default_value_t = 30)]
-        days: i64,
+        /// How many days back (1–3650)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        days: u32,
         #[arg(long)]
         json: bool,
     },
@@ -171,8 +171,28 @@ fn status(as_json: bool, offline: bool, refresh: bool) -> Result<(), String> {
         Some(collectors::collect(&cfg, &store, mode).map_err(|e| e.to_string())?)
     };
     let now = time::now_ms();
-    // two days covers the longest lookback (weekly: ~34 h)
-    let history = predict::by_key(&store.read_samples(now - 49 * 3_600_000).map_err(|e| e.to_string())?);
+    // History only as far back as the windows that can still get a forecast need.
+    let need = {
+        let l = store.lock().map_err(|e| e.to_string())?;
+        l.latest
+            .samples
+            .values()
+            .filter(|s| {
+                s.resets_at.is_some_and(|r| r * 1000 > now)
+                    && now - s.t <= predict::STALE_AFTER_MS
+                    && s.used_percent < predict::FULL
+            })
+            .map(|s| predict::lookback_ms(&s.window))
+            .max()
+    };
+    let history = match need {
+        Some(look) => predict::by_key(
+            &store
+                .read_samples(now - look - predict::STALE_AFTER_MS)
+                .map_err(|e| e.to_string())?,
+        ),
+        None => Default::default(),
+    };
     let views = {
         let l = store.lock().map_err(|e| e.to_string())?;
         report::build(&cfg, &l.latest, &l.state, &history, now)
@@ -249,10 +269,10 @@ fn outlook_text(o: &Outlook, c: Confidence, now_ms: i64) -> String {
     }
 }
 
-fn stats(days: i64, as_json: bool) -> Result<(), String> {
+fn stats(days: u32, as_json: bool) -> Result<(), String> {
     let now = time::now_ms();
     let samples = store()
-        .read_samples(now - days * 86_400_000)
+        .read_samples(now - i64::from(days) * 86_400_000)
         .map_err(|e| e.to_string())?;
     let rep = accuracy::replay(&samples, now);
     if as_json {

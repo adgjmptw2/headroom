@@ -10,9 +10,6 @@ use crate::predict::{self, Forecast};
 use crate::store::{Latest, State};
 use crate::time;
 
-/// A reading older than this may no longer be true.
-pub const STALE_AFTER_S: i64 = 15 * 60;
-
 #[derive(Debug, Serialize)]
 pub struct WindowView {
     pub window: String,
@@ -112,7 +109,7 @@ fn window_view(s: &Sample, history: Option<&Vec<Sample>>, now_ms: i64) -> Window
         measured_at: time::iso_ms(s.t),
         age_s,
         reset_passed: s.resets_at.is_some_and(|r| r * 1000 <= now_ms),
-        stale: age_s > STALE_AFTER_S,
+        stale: now_ms - s.t > predict::STALE_AFTER_MS,
         source: s.source.clone(),
         forecast: predict::forecast(&h, now_ms),
     }

@@ -106,10 +106,12 @@ impl Store {
         days.sort();
         let mut out = Vec::new();
         for day in days {
-            let text = fs::read_to_string(&day)?;
+            // Bytes, line by line: a half-written line may end inside a multi-byte character.
+            let bytes = fs::read(&day)?;
             out.extend(
-                text.lines()
-                    .filter_map(|l| serde_json::from_str::<Sample>(l).ok())
+                bytes
+                    .split(|&b| b == b'\n')
+                    .filter_map(|l| serde_json::from_slice::<Sample>(l).ok())
                     .filter(|s| s.t >= since_ms),
             );
         }
@@ -294,7 +296,8 @@ mod tests {
             .append(true)
             .open(tmp.path().join("samples").join("2026-12-06.jsonl"))
             .unwrap();
-        f.write_all(b"{\"t\":17964").unwrap(); // another process is mid-write
+        // another process is mid-write, cut inside a Korean character (U+AC00 = EA B0 80)
+        f.write_all(b"{\"t\":17964,\"account\":\"\xEA\xB0").unwrap();
         let got: Vec<f64> = store
             .read_samples(t0 - 1_000)
             .unwrap()
