@@ -175,6 +175,7 @@ pub fn replay(samples: &[Sample], now_ms: i64) -> Report {
     }
     rep.rows = scores
         .into_iter()
+        .filter(|(_, s)| s.points > 0)
         .map(|((_, window, order), s)| Row {
             window,
             by: ["high", "medium", "low"]

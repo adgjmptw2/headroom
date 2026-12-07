@@ -182,15 +182,11 @@ fn status(as_json: bool, offline: bool, refresh: bool) -> Result<(), String> {
                     && now - s.t <= predict::STALE_AFTER_MS
                     && s.used_percent < predict::FULL
             })
-            .map(|s| predict::lookback_ms(&s.window))
-            .max()
+            .map(|s| s.t - predict::lookback_ms(&s.window))
+            .min()
     };
     let history = match need {
-        Some(look) => predict::by_key(
-            &store
-                .read_samples(now - look - predict::STALE_AFTER_MS)
-                .map_err(|e| e.to_string())?,
-        ),
+        Some(since) => predict::by_key(&store.read_samples(since).map_err(|e| e.to_string())?),
         None => Default::default(),
     };
     let views = {
