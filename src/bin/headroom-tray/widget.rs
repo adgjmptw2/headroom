@@ -1,8 +1,12 @@
-//! The taskbar widget: every tool's 5-hour and weekly use, always in sight, inside the Windows 10 taskbar. Its window
-//! becomes a child of the taskbar (`Shell_TrayWnd`) and the task buttons' area is narrowed by its width, so nothing
-//! is covered; the full width comes back when it goes away. It is drawn with per-pixel alpha so the taskbar shows
-//! through, never takes focus, and a click opens the panel. Explorer may lay the taskbar out again at any time (and
-//! a restart destroys the window), so `tick` checks the place and fixes it.
+//! The taskbar widget: every tool's 5-hour and weekly use, always in sight. Two places:
+//! - "위" (default): a small rounded strip just above the taskbar by the clock, on top of other windows; it steps
+//!   aside while a full-screen app or a game runs.
+//! - "안": a child of the taskbar (`Shell_TrayWnd`) over the right end of the task buttons' area, drawn with the
+//!   taskbar showing through. Windows 10 (19045) undoes outside resizing of that area, so this suits only taskbars
+//!   with room to spare; otherwise the last buttons go under it.
+//!
+//! It never takes focus, and a click opens the panel. Explorer may lay the taskbar out again at any time (and a
+//! restart destroys a child window), so `tick` checks the place and fixes it.
 
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -16,18 +20,22 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, GdiFlush,
 };
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWL_STYLE, GetParent, GetWindowRect,
-    HWND_TOP, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MA_NOACTIVATE, MoveWindow, RegisterClassExW, SW_HIDE,
+    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetParent, SetWindowLongW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::draw::{self, Box2, Canvas, Font, Rgb, Theme, mix};
+use crate::panel;
 
 /// Sent after TrackMouseEvent(TME_LEAVE) when the mouse leaves (declared in the Controls headers).
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -35,22 +43,17 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const CHECK_EVERY: Duration = Duration::from_millis(1000);
 /// The task buttons keep at least this much room (96-DPI pixels); with less the widget stays out.
 const MIN_TASKS: i32 = 200;
-
-/// Where the widget sits: the task button area it narrowed, to give the width back.
-#[derive(Clone, Copy)]
-struct Dock {
-    task: HWND,
-    /// The task area's position inside its parent (the rebar) and its full width there.
-    x: i32,
-    y: i32,
-    full_w: i32,
-    h: i32,
-}
+/// The floating strip's distance from the work area's edges (96-DPI pixels).
+const FLOAT_GAP: i32 = 8;
+/// How often a floating widget looks for a running game (a process list snapshot).
+const GAME_CHECK: Duration = Duration::from_secs(5);
 
 struct State {
     hwnd: HWND,
+    /// The place the current window was made for.
+    made_for: WidgetMode,
     groups: Vec<PanelGroup>,
-    enabled: bool,
+    mode: WidgetMode,
     compact: bool,
     bars: BarStyle,
     dark: bool,
@@ -60,8 +63,9 @@ struct State {
     tracking: bool,
     clicked: bool,
     dirty: bool,
-    dock: Option<Dock>,
     checked: Option<Instant>,
+    game: bool,
+    game_checked: Option<Instant>,
 }
 
 thread_local! {
@@ -96,8 +100,9 @@ impl Widget {
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 hwnd: null_mut(),
+                made_for: WidgetMode::Off,
                 groups: Vec::new(),
-                enabled: false,
+                mode: WidgetMode::Off,
                 compact: false,
                 bars: BarStyle::default(),
                 dark: true,
@@ -107,8 +112,9 @@ impl Widget {
                 tracking: false,
                 clicked: false,
                 dirty: true,
-                dock: None,
                 checked: None,
+                game: false,
+                game_checked: None,
             })
         });
         Widget
@@ -116,12 +122,10 @@ impl Widget {
 
     /// New numbers or settings. Takes effect at once.
     pub fn set(&self, view: &View, ui: &UiConfig) {
-        let enabled = ui.widget != WidgetMode::Off;
         let changed = with(|s| {
-            let changed =
-                s.groups != view.panel || s.enabled != enabled || s.compact != ui.compact || s.bars != ui.bars;
+            let changed = s.groups != view.panel || s.mode != ui.widget || s.compact != ui.compact || s.bars != ui.bars;
             s.groups = view.panel.clone();
-            s.enabled = enabled;
+            s.mode = ui.widget;
             s.compact = ui.compact;
             s.bars = ui.bars;
             if changed {
@@ -138,18 +142,19 @@ impl Widget {
 
     /// Keeps the widget in its place (at most once a second, or at once after a change).
     pub fn tick(&self) {
-        let Some((enabled, due)) = with(|s| (s.enabled, s.checked.is_none_or(|t| t.elapsed() >= CHECK_EVERY))) else {
+        let Some((mode, due)) = with(|s| (s.mode, s.checked.is_none_or(|t| t.elapsed() >= CHECK_EVERY))) else {
             return;
         };
         if !due {
             return;
         }
         with(|s| s.checked = Some(Instant::now()));
-        if enabled {
-            if !self.place() {
-                self.remove_window();
-            }
-        } else {
+        let placed = match mode {
+            WidgetMode::Taskbar => self.place(),
+            WidgetMode::Floating => self.place_floating(),
+            WidgetMode::Off => false,
+        };
+        if !placed {
             self.remove_window();
         }
     }
@@ -168,18 +173,13 @@ impl Widget {
             .then(|| Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 
-    /// Gives the task buttons their width back and removes the window (on exit or when turned off).
+    /// Removes the window (on exit, when turned off, or when the taskbar has no room for it).
     pub fn remove_window(&self) {
-        let Some((hwnd, dock)) = with(|s| (std::mem::replace(&mut s.hwnd, null_mut()), s.dock.take())) else {
+        let Some(hwnd) = with(|s| std::mem::replace(&mut s.hwnd, null_mut())) else {
             return;
         };
-        // SAFETY: restores explorer's task area to the width it had, then destroys our own window.
+        // SAFETY: destroys our own window.
         unsafe {
-            if let Some(d) = dock
-                && IsWindow(d.task) != 0
-            {
-                MoveWindow(d.task, d.x, d.y, d.full_w, d.h, 1);
-            }
             if !hwnd.is_null() && IsWindow(hwnd) != 0 {
                 ShowWindow(hwnd, SW_HIDE);
                 DestroyWindow(hwnd);
@@ -188,12 +188,11 @@ impl Widget {
         with(|s| s.dirty = true);
     }
 
-    /// Docks into the taskbar: makes the window when needed (also after explorer restarted), narrows the task
-    /// buttons, positions and draws. `false` when there is no horizontal taskbar with room for it.
+    /// Docks into the taskbar: makes the window when needed (also after explorer restarted), positions and
+    /// draws. `false` when there is no horizontal taskbar with room for it.
     fn place(&self) -> bool {
         let cls = |s: &str| wide(s);
-        // SAFETY: plain window queries; the only windows changed are ours and explorer's task area, whose width is
-        // given back in `remove_window`.
+        // SAFETY: plain window queries; the only window changed is ours.
         unsafe {
             let tb = FindWindowW(cls("Shell_TrayWnd").as_ptr(), null());
             let rebar = FindWindowExW(tb, null_mut(), cls("ReBarWindow32").as_ptr(), null());
@@ -219,13 +218,11 @@ impl Widget {
             let Some((mut hwnd, w, h, mut dirty)) = job else {
                 return false;
             };
-            let (x_in_rebar, y_in_rebar) = (tr.x - rr.x, tr.y - rr.y);
-            let full_w = rr.w - x_in_rebar;
-            let want = full_w - w;
-            if w <= 8 || want < px(MIN_TASKS, scale) {
+            if w <= 8 || tr.right() - tr.x - w < px(MIN_TASKS, scale) {
                 return false;
             }
-            if hwnd.is_null() || IsWindow(hwnd) == 0 || GetParent(hwnd) != tb {
+            let made_for = with(|s| s.made_for).unwrap_or(WidgetMode::Off);
+            if hwnd.is_null() || IsWindow(hwnd) == 0 || GetParent(hwnd) != tb || made_for != WidgetMode::Taskbar {
                 if !hwnd.is_null() && IsWindow(hwnd) != 0 {
                     DestroyWindow(hwnd);
                 }
@@ -234,21 +231,12 @@ impl Widget {
                     return false;
                 }
                 dirty = true;
-                with(|s| s.hwnd = hwnd);
+                with(|s| {
+                    s.hwnd = hwnd;
+                    s.made_for = WidgetMode::Taskbar;
+                });
             }
-            if tr.w != want {
-                MoveWindow(task, x_in_rebar, y_in_rebar, want, tr.h, 1);
-            }
-            with(|s| {
-                s.dock = Some(Dock {
-                    task,
-                    x: x_in_rebar,
-                    y: y_in_rebar,
-                    full_w,
-                    h: tr.h,
-                })
-            });
-            // taskbar client coordinates: the right end of the rebar, centred vertically
+            // taskbar client coordinates: the right end of the task area, centred vertically
             let (x, y) = (rr.right() - w - tbr.x, (tbr.h - h) / 2);
             let wr = rect(hwnd);
             if dirty || wr.w != w || wr.h != h || wr.x - tbr.x != x || wr.y - tbr.y != y {
@@ -259,6 +247,124 @@ impl Widget {
             }
             true
         }
+    }
+}
+
+impl Widget {
+    /// A strip just above the taskbar by the clock (below it for a taskbar at the top), on top of other windows,
+    /// hidden while a full-screen app or a game runs. `false` when there is no screen to put it on.
+    fn place_floating(&self) -> bool {
+        // SAFETY: plain window and monitor queries; the only window changed is ours.
+        unsafe {
+            let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+            let mon = if tb.is_null() {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                MonitorFromWindow(tb, MONITOR_DEFAULTTOPRIMARY)
+            };
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return false;
+            }
+            let (mut dx, mut dy) = (96u32, 96u32);
+            if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) != 0 {
+                dx = 96;
+            }
+            let scale = f64::from(dx.clamp(48, 480)) / 96.0;
+            let work = mi.rcWork;
+            let hwnd = with(|s| s.hwnd).unwrap_or(null_mut());
+            // out of the way of games and full-screen apps (the window stays, hidden)
+            if panel::fullscreen_app(hwnd) || self.game_running() {
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return true;
+            }
+            let dark = system_dark();
+            let job = with(|s| {
+                if s.dirty || s.scale != scale || s.dark != dark || s.made_for != WidgetMode::Floating {
+                    s.layout = panel_layout::widget_layout(&s.groups, 32, s.compact, s.bars);
+                }
+                s.scale = scale;
+                s.dark = dark;
+                (px(s.layout.w, scale), px(s.layout.h, scale), s.dirty, s.made_for)
+            });
+            let Some((w, h, mut dirty, made_for)) = job else {
+                return false;
+            };
+            if w <= 8 {
+                return false;
+            }
+            let mut hwnd = hwnd;
+            if hwnd.is_null() || IsWindow(hwnd) == 0 || made_for != WidgetMode::Floating {
+                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                    DestroyWindow(hwnd);
+                }
+                hwnd = create_floating();
+                if hwnd.is_null() {
+                    return false;
+                }
+                dirty = true;
+                with(|s| {
+                    s.hwnd = hwnd;
+                    s.made_for = WidgetMode::Floating;
+                    s.dirty = true;
+                });
+            }
+            let gap = px(FLOAT_GAP, scale);
+            let top_bar = !tb.is_null() && {
+                let r = rect(tb);
+                r.w > r.h && r.y <= mi.rcMonitor.top
+            };
+            let x = work.right - w - gap;
+            let y = if top_bar { work.top + gap } else { work.bottom - h - gap };
+            let wr = rect(hwnd);
+            let hidden = windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0;
+            if dirty || hidden || wr.w != w || wr.h != h || wr.x != x || wr.y != y {
+                if !redraw(hwnd) {
+                    return false;
+                }
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            true
+        }
+    }
+
+    fn game_running(&self) -> bool {
+        let due = with(|s| s.game_checked.is_none_or(|t| t.elapsed() >= GAME_CHECK)).unwrap_or(false);
+        if !due {
+            return with(|s| s.game).unwrap_or(false);
+        }
+        let game = headroom::game_guard::game_running();
+        with(|s| {
+            s.game = game;
+            s.game_checked = Some(Instant::now());
+        });
+        game
+    }
+}
+
+/// Makes the floating strip window.
+unsafe fn create_floating() -> HWND {
+    let class = wide("headroom_tray_widget");
+    let title = wide("Headroom");
+    // SAFETY: a layered, topmost tool window of our own class that never takes focus.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
     }
 }
 
@@ -315,7 +421,7 @@ fn px(v: i32, scale: f64) -> i32 {
 fn redraw(hwnd: HWND) -> bool {
     let Some(canvas) = with(|s| {
         s.dirty = false;
-        render(&s.layout, s.scale, s.dark, s.hover)
+        render(&s.layout, s.scale, s.dark, s.hover, s.made_for == WidgetMode::Floating)
     })
     .flatten() else {
         return false;
@@ -433,7 +539,7 @@ fn over_round(c: &mut Canvas, b: Box2, radius: f64, rgb: Rgb, opacity: f64) {
 
 /// The widget on a transparent background: shapes composited directly, text through a grey-scale coverage mask
 /// (ClearType's colour fringes would show where the taskbar shows through).
-pub fn render(layout: &Layout, scale: f64, dark: bool, hover: bool) -> Option<Canvas> {
+pub fn render(layout: &Layout, scale: f64, dark: bool, hover: bool, floating: bool) -> Option<Canvas> {
     let s = scale;
     let (w, h) = (px(layout.w, s), px(layout.h, s));
     let mut out = Canvas::new(w, h)?;
@@ -450,6 +556,12 @@ pub fn render(layout: &Layout, scale: f64, dark: bool, hover: bool) -> Option<Ca
         ([0, 0, 0], [20, 20, 20], [80, 80, 86])
     };
     let b = |r: &Rect| Box2::of(r, s, 0);
+    if floating {
+        // over other windows: its own rounded card, so the text never sits on a busy background
+        let all = b(&Rect::new(0, 0, layout.w, layout.h));
+        over_round(&mut out, all, 9.0 * s, t.shell_border, 0.96);
+        over_round(&mut out, all.inset(s.max(1.0)), 8.0 * s, t.shell, 1.0);
+    }
     if hover {
         over_round(&mut out, b(&Rect::new(0, 0, layout.w, layout.h)), 5.0 * s, tint, 0.10);
     }
@@ -562,7 +674,7 @@ mod tests {
             ("widget-light-150", false, false, BarStyle::Segments, 1.5),
         ] {
             let layout = panel_layout::widget_layout(&groups, 36, compact, bars);
-            let mut c = render(&layout, scale, dark, false).expect("a bitmap");
+            let mut c = render(&layout, scale, dark, false, compact).expect("a bitmap");
             let (w, h) = (c.w, c.h);
             let p = c.pixels().to_vec();
             assert!(

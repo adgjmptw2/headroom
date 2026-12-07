@@ -30,10 +30,11 @@ pub enum BarStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WidgetMode {
-    /// Inside the taskbar.
-    #[default]
+    /// Over the right end of the task buttons, inside the taskbar (only for taskbars with room to spare: Windows 10
+    /// does not let other programs narrow the button area).
     Taskbar,
-    /// A small strip just above the taskbar.
+    /// A small strip just above the taskbar, by the clock.
+    #[default]
     Floating,
     Off,
 }

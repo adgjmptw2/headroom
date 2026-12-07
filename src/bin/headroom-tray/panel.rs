@@ -486,8 +486,11 @@ fn act(hwnd: HWND, hit: Hit) {
                 s.ui.bars = b;
                 save = true;
             }
-            Hit::Widget(mode, compact) => {
+            Hit::Widget(mode) => {
                 s.ui.widget = mode;
+                save = true;
+            }
+            Hit::Compact(compact) => {
                 s.ui.compact = compact;
                 save = true;
             }
@@ -690,7 +693,7 @@ fn screen_at(r: Rect) -> Option<Screen> {
 
 /// A borderless window (no title bar) covering its whole monitor is in the foreground: a game, a video, a slide
 /// show. Maximized windows keep their title bar, so they do not count even with an auto-hidden taskbar.
-fn fullscreen_app(own: HWND) -> bool {
+pub(crate) fn fullscreen_app(own: HWND) -> bool {
     // SAFETY: plain queries on the foreground window with valid out-pointers.
     unsafe {
         let fg = GetForegroundWindow();

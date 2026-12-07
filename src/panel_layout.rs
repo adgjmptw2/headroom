@@ -48,8 +48,10 @@ pub enum Hit {
     Pinned,
     Theme(ThemeChoice),
     Bars(BarStyle),
-    /// The taskbar widget: shown or not, and compact.
-    Widget(WidgetMode, bool),
+    /// Where the taskbar widget is.
+    Widget(WidgetMode),
+    /// The widget leaves out the time left.
+    Compact(bool),
 }
 
 /// Text colour roles; the window maps them to the theme.
@@ -404,7 +406,7 @@ fn tile_items(l: &mut Layout, t: Rect, row: &PanelRow, bars: BarStyle) {
 
 fn settings(l: &mut Layout, ui: &UiConfig, mut y: i32) -> i32 {
     let cw = WIDTH - 2 * PAD;
-    let rows = 4;
+    let rows = 5;
     let card = Rect::new(PAD, y, cw, rows * 52 + 8);
     l.items.push(Item::Panel {
         r: card,
@@ -459,17 +461,22 @@ fn settings(l: &mut Layout, ui: &UiConfig, mut y: i32) -> i32 {
     l.items.push(Item::Rule {
         r: Rect::new(x0, y, w, 1),
     });
-    let widget = [
-        ("자세히", Hit::Widget(WidgetMode::Taskbar, false)),
-        ("간단히", Hit::Widget(WidgetMode::Taskbar, true)),
-        ("끔", Hit::Widget(WidgetMode::Off, ui.compact)),
+    let place = [
+        ("위", Hit::Widget(WidgetMode::Floating)),
+        ("안", Hit::Widget(WidgetMode::Taskbar)),
+        ("끔", Hit::Widget(WidgetMode::Off)),
     ];
-    let selected = match (ui.widget, ui.compact) {
-        (WidgetMode::Off, _) => 2,
-        (_, true) => 1,
-        (_, false) => 0,
-    };
-    choice_row(l, x0, y, w, "작업표시줄", &widget, selected);
+    let selected = place
+        .iter()
+        .position(|(_, h)| *h == Hit::Widget(ui.widget))
+        .unwrap_or(0);
+    choice_row(l, x0, y, w, "위젯 위치", &place, selected);
+    y += 52;
+    l.items.push(Item::Rule {
+        r: Rect::new(x0, y, w, 1),
+    });
+    let detail = [("자세히", Hit::Compact(false)), ("간단히", Hit::Compact(true))];
+    choice_row(l, x0, y, w, "위젯 내용", &detail, usize::from(ui.compact));
     card.bottom()
 }
 
