@@ -40,6 +40,9 @@ pub struct AccountView {
     pub windows: Vec<WindowView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The last read failed (the readings shown are older): why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 /// `history`: recent readings by `Sample::key` (see `predict::by_key`), used for the forecasts.
@@ -61,6 +64,7 @@ pub fn build(
             in_config: true,
             windows: Vec::new(),
             note: None,
+            failed: None,
         })
         .collect();
     for s in latest.samples.values() {
@@ -75,6 +79,7 @@ pub fn build(
                     in_config: false,
                     windows: Vec::new(),
                     note: Some("accounts.toml에 없는 계정".to_owned()),
+                    failed: None,
                 });
                 views.len() - 1
             }
@@ -89,11 +94,13 @@ pub fn build(
         });
         if v.windows.is_empty() && v.note.is_none() {
             v.note = Some(empty_note(v.vendor, state));
-        } else if v.vendor == Vendor::OpenCode
-            && let Some(e) = &state.opencode_error
-        {
+        } else if v.in_config && !v.windows.is_empty() {
             // the readings shown are from before the failure
-            v.note = Some(format!("마지막 조회 실패: {e}"));
+            v.failed = match v.vendor {
+                Vendor::OpenCode => state.opencode_error.clone(),
+                Vendor::Agy => state.agy_error.clone(),
+                Vendor::Claude | Vendor::Codex => None,
+            };
         }
     }
     views

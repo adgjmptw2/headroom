@@ -245,6 +245,9 @@ fn print_status(views: &[AccountView], now_ms: i64) {
         if let Some(n) = &v.note {
             println!("  {n}");
         }
+        if let Some(e) = &v.failed {
+            println!("  마지막 조회 실패 — 아래는 그 전 값: {e}");
+        }
         for w in &v.windows {
             let group = w.group.as_deref().map(|g| format!("{g} ")).unwrap_or_default();
             let label = match w.window.as_str() {

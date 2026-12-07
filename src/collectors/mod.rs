@@ -53,7 +53,7 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
             Some((acc.id.clone(), codex::scan(acc.dir.as_ref()?, &acc.id, since)))
         })
         .collect();
-    let (agy_exe, oc_auth) = {
+    let agy_exe = {
         let mut l = store.lock()?;
         for (id, samples) in scans {
             // another process may have moved the cursor while we were reading
@@ -77,17 +77,8 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
         if exe.is_some() {
             l.state.agy_started = Some(now_ms);
         }
-        // a quick HTTPS request: fine during a game too
-        let oc = cfg.opencode_auth.clone().filter(|_| match agy_mode {
-            AgyMode::Skip => false,
-            AgyMode::Force => opencode::due(&l.state, now_ms, true),
-            AgyMode::Auto => opencode::due(&l.state, now_ms, false),
-        });
-        if oc.is_some() {
-            l.state.opencode_asked = Some(now_ms);
-        }
         l.save_state()?;
-        (exe.map(|e| (e, now_ms)), oc.map(|a| (a, now_ms)))
+        exe.map(|e| (e, now_ms))
     };
     if let Some((exe, stamp)) = agy_exe {
         let start = Instant::now();
@@ -124,8 +115,23 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
         });
         l.save_state()?;
     }
-    // after agy, so a slow answer here never delays agy past its running marker
-    if let Some((auth, stamp)) = oc_auth {
+    // After agy, so a slow answer here never delays agy past its running marker; decided and stamped right before
+    // the request, so the stamp says when it was really asked. A quick HTTPS request: fine during a game too.
+    let oc = match &cfg.opencode_auth {
+        Some(auth) if agy_mode != AgyMode::Skip => {
+            let mut l = store.lock()?;
+            let now_ms = time::now_ms();
+            if opencode::due(&l.state, now_ms, agy_mode == AgyMode::Force) {
+                l.state.opencode_asked = Some(now_ms);
+                l.save_state()?;
+                Some((auth.clone(), now_ms))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some((auth, stamp)) = oc {
         let start = Instant::now();
         let result = opencode::read(&auth, time::now_ms());
         let ms = start.elapsed().as_millis() as u64;

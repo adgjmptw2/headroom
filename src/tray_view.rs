@@ -141,7 +141,8 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
                 level = Level::Danger;
             }
         }
-        rows.push(format!("{name} · {}   {}", v.name, cells.join(" · ")));
+        let failed = if v.failed.is_some() { "   (조회 실패)" } else { "" };
+        rows.push(format!("{name} · {}   {}{failed}", v.name, cells.join(" · ")));
     }
     View {
         tooltip,
@@ -221,7 +222,12 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
                 };
             }
             g.title.push_str(&suffix);
-            g.age = time::ago(age);
+            // the readings are from before a failed read: say so where the age goes
+            g.age = if v.failed.is_some() {
+                "조회 실패".to_owned()
+            } else {
+                time::ago(age)
+            };
             g.live = age * 1000 <= predict::STALE_AFTER_MS;
             g
         })
@@ -348,6 +354,7 @@ mod tests {
             in_config: true,
             windows,
             note: None,
+            failed: None,
         }
     }
 
@@ -478,6 +485,12 @@ mod tests {
             now,
         );
         assert_eq!((v.level, v.badge()), (Level::Danger, "100".to_owned()));
+        // a failed read next to older readings is said, in the menu and the panel
+        let mut oc = account(Vendor::OpenCode, vec![window(FIVE_HOUR, 5.0)]);
+        oc.failed = Some("OpenCode 응답 500".into());
+        let v = build(&[oc], &[], now);
+        assert!(v.rows[0].ends_with("(조회 실패)"), "{}", v.rows[0]);
+        assert_eq!(v.panel[0].age, "조회 실패");
     }
 
     #[test]

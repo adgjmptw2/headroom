@@ -19,20 +19,46 @@ pub const KEEP_DAYS: i64 = 30;
 /// The same value again within this gap is not written (the status line fires many times a minute).
 pub const REPEAT_GAP_MS: i64 = 60_000;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Readings this version cannot read (a tool added by a newer version) are kept aside as they are and written back
+/// unchanged: they never make the whole file unreadable (which would move it aside and lose every other tool's newest
+/// reading), and an older version running next to a newer one does not erase them.
+#[derive(Clone, Debug, Default)]
 pub struct Latest {
-    #[serde(default, deserialize_with = "known_samples")]
     pub samples: BTreeMap<String, Sample>,
+    unknown: BTreeMap<String, serde_json::Value>,
 }
 
-/// Readings this version cannot read (a tool added by a newer version) are skipped one by one, so they never make
-/// the whole file unreadable — which would move it aside and lose every other tool's newest reading.
-fn known_samples<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Sample>, D::Error> {
-    let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|(k, v)| serde_json::from_value(v).ok().map(|s| (k, s)))
-        .collect())
+#[derive(Serialize, Deserialize)]
+struct RawLatest {
+    #[serde(default)]
+    samples: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for Latest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Latest, D::Error> {
+        let mut l = Latest::default();
+        for (k, v) in RawLatest::deserialize(d)?.samples {
+            match serde_json::from_value::<Sample>(v.clone()) {
+                Ok(s) => {
+                    l.samples.insert(k, s);
+                }
+                Err(_) => {
+                    l.unknown.insert(k, v);
+                }
+            }
+        }
+        Ok(l)
+    }
+}
+
+impl Serialize for Latest {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut samples = self.unknown.clone();
+        for (k, v) in &self.samples {
+            samples.insert(k.clone(), serde_json::to_value(v).map_err(serde::ser::Error::custom)?);
+        }
+        RawLatest { samples }.serialize(s)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -263,6 +289,12 @@ mod tests {
             "future|b||five_hour":{"t":1,"vendor":"future","account":"b","window":"five_hour","used_percent":9.0,"source":"x"}}}"#;
         let l: Latest = serde_json::from_str(text).unwrap();
         assert_eq!(l.samples.keys().collect::<Vec<_>>(), ["claude|a||five_hour"]);
+        // written back, the unknown one is still there for the version that knows it
+        let again = serde_json::to_string(&l).unwrap();
+        assert!(
+            again.contains("future|b||five_hour") && again.contains("claude|a||five_hour"),
+            "{again}"
+        );
     }
 
     use super::*;
