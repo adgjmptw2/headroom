@@ -31,10 +31,19 @@ pub fn running(state: &State, now_ms: i64) -> bool {
         .is_some_and(|t| now_ms - t < TIMEOUT.as_millis() as i64 + 5_000)
 }
 
-pub fn run(exe: &Path) -> Result<Vec<u8>, String> {
+/// agy's own switch: without it, a run 15 min after the last update check spawns a background updater, and that
+/// process opens a console window on the user's screen even though agy itself was started hidden. Only `true` turns
+/// it off (`1` does not: checked against agy 1.5's log, "Auto-update disabled via environment variable").
+const NO_AUTO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+fn command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.args(["usage", "--json"]);
-    let out = proc::run_hidden(&mut cmd, None, TIMEOUT)?;
+    cmd.args(["usage", "--json"]).env(NO_AUTO_UPDATE, "true");
+    cmd
+}
+
+pub fn run(exe: &Path) -> Result<Vec<u8>, String> {
+    let out = proc::run_hidden(&mut command(exe), None, TIMEOUT)?;
     if out.code != Some(0) {
         return Err(format!("agy usage exited with {:?}", out.code));
     }
@@ -159,6 +168,16 @@ mod tests {
         assert_eq!(window_minutes(Some("5h")), Some(300));
         assert_eq!(window_minutes(Some("weekly")), Some(10_080));
         assert_eq!(window_minutes(Some("h")), None);
+    }
+
+    #[test]
+    fn never_starts_the_updater() {
+        let cmd = command(Path::new("agy.exe"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(NO_AUTO_UPDATE.as_ref(), Some("true".as_ref()))),
+            "{envs:?}"
+        );
     }
 
     #[test]
