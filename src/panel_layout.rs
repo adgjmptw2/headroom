@@ -686,9 +686,15 @@ fn rings(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
         let n = g.rows.len() as i32;
         let cw = (x1 - x0) / n;
         for (j, row) in g.rows.iter().enumerate() {
+            // the rings show 5 hours and the week; any other window shows its percent here
+            let value = if matches!(row.label, "5시간" | "주간") {
+                left_or_note(row).to_owned()
+            } else {
+                pct(row)
+            };
             l.items.push(text(
                 Rect::new(x0 + j as i32 * cw, ry, cw, 40),
-                &format!("{} {}", row.label, left_or_note(row)),
+                &format!("{} {value}", row.label),
                 Ink::Secondary,
                 Font::Small,
                 if j as i32 == n - 1 && n > 1 {

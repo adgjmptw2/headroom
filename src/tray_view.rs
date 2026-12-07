@@ -135,7 +135,7 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
             if w.window == FIVE_HOUR {
                 fill = fill.max(w.used_percent);
                 level = worse(level, level_of(w.used_percent));
-            } else if w.window == WEEKLY && w.used_percent >= FULL {
+            } else if matches!(w.window.as_str(), WEEKLY | MONTHLY) && w.used_percent >= FULL {
                 // the 5-hour window cannot be used either
                 fill = 100.0;
                 level = Level::Danger;
@@ -468,6 +468,16 @@ mod tests {
             now,
         );
         assert_eq!((v.level, v.badge()), (Level::Warn, "74".to_owned()));
+        // a used-up month blocks use: full and red
+        let v = build(
+            &[account(
+                Vendor::OpenCode,
+                vec![window(FIVE_HOUR, 5.0), window(MONTHLY, 100.0)],
+            )],
+            &[],
+            now,
+        );
+        assert_eq!((v.level, v.badge()), (Level::Danger, "100".to_owned()));
     }
 
     #[test]

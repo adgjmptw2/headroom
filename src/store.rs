@@ -21,8 +21,18 @@ pub const REPEAT_GAP_MS: i64 = 60_000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Latest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_samples")]
     pub samples: BTreeMap<String, Sample>,
+}
+
+/// Readings this version cannot read (a tool added by a newer version) are skipped one by one, so they never make
+/// the whole file unreadable — which would move it aside and lose every other tool's newest reading.
+fn known_samples<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Sample>, D::Error> {
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| serde_json::from_value(v).ok().map(|s| (k, s)))
+        .collect())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -246,6 +256,15 @@ pub fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reading_of_an_unknown_tool_does_not_lose_the_others() {
+        let text = r#"{"samples":{
+            "claude|a||five_hour":{"t":1,"vendor":"claude","account":"a","window":"five_hour","used_percent":5.0,"source":"x"},
+            "future|b||five_hour":{"t":1,"vendor":"future","account":"b","window":"five_hour","used_percent":9.0,"source":"x"}}}"#;
+        let l: Latest = serde_json::from_str(text).unwrap();
+        assert_eq!(l.samples.keys().collect::<Vec<_>>(), ["claude|a||five_hour"]);
+    }
+
     use super::*;
     use crate::model::Vendor;
 

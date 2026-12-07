@@ -89,6 +89,11 @@ pub fn build(
         });
         if v.windows.is_empty() && v.note.is_none() {
             v.note = Some(empty_note(v.vendor, state));
+        } else if v.vendor == Vendor::OpenCode
+            && let Some(e) = &state.opencode_error
+        {
+            // the readings shown are from before the failure
+            v.note = Some(format!("마지막 조회 실패: {e}"));
         }
     }
     views

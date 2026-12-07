@@ -87,37 +87,8 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
             l.state.opencode_asked = Some(now_ms);
         }
         l.save_state()?;
-        (exe.map(|e| (e, now_ms)), oc)
+        (exe.map(|e| (e, now_ms)), oc.map(|a| (a, now_ms)))
     };
-    if let Some(auth) = oc_auth {
-        let start = Instant::now();
-        let result = opencode::read(&auth, time::now_ms());
-        let ms = start.elapsed().as_millis() as u64;
-        let mut l = store.lock()?;
-        rep.opencode = Some(match result {
-            Ok(samples) => {
-                let new = l.record(&samples)?;
-                l.state.opencode_last_ok = Some(time::now_ms());
-                l.state.opencode_error = None;
-                AgyRun {
-                    ok: true,
-                    new,
-                    ms,
-                    error: None,
-                }
-            }
-            Err(e) => {
-                l.state.opencode_error = Some(e.clone());
-                AgyRun {
-                    ok: false,
-                    new: 0,
-                    ms,
-                    error: Some(e),
-                }
-            }
-        });
-        l.save_state()?;
-    }
     if let Some((exe, stamp)) = agy_exe {
         let start = Instant::now();
         let result = agy::run(&exe).and_then(|bytes| agy::parse(&bytes, time::now_ms()));
@@ -143,6 +114,42 @@ pub fn collect(cfg: &Config, store: &Store, agy_mode: AgyMode) -> std::io::Resul
             Err(e) => {
                 l.state.agy_last_fail = Some(finished);
                 l.state.agy_error = Some(e.clone());
+                AgyRun {
+                    ok: false,
+                    new: 0,
+                    ms,
+                    error: Some(e),
+                }
+            }
+        });
+        l.save_state()?;
+    }
+    // after agy, so a slow answer here never delays agy past its running marker
+    if let Some((auth, stamp)) = oc_auth {
+        let start = Instant::now();
+        let result = opencode::read(&auth, time::now_ms());
+        let ms = start.elapsed().as_millis() as u64;
+        let mut l = store.lock()?;
+        // another process may have asked again since; its answer is the newer one
+        let newest = l.state.opencode_asked == Some(stamp);
+        rep.opencode = Some(match result {
+            Ok(samples) => {
+                let new = l.record(&samples)?;
+                if newest {
+                    l.state.opencode_last_ok = Some(time::now_ms());
+                    l.state.opencode_error = None;
+                }
+                AgyRun {
+                    ok: true,
+                    new,
+                    ms,
+                    error: None,
+                }
+            }
+            Err(e) => {
+                if newest {
+                    l.state.opencode_error = Some(e.clone());
+                }
                 AgyRun {
                     ok: false,
                     new: 0,

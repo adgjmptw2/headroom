@@ -66,8 +66,10 @@ pub fn parts(
             label = format!("{label}:{name}");
         }
         let pct = |s: &Option<&Sample>| match s {
-            Some(s) if !s.resets_at.is_some_and(|r| r * 1000 <= now_ms) => format!("{:.0}", s.used_percent),
-            _ => "-".to_owned(), // no reading, or the window has reset since (the value is lower now)
+            // reset since the reading: a new window with nothing used yet
+            Some(s) if s.resets_at.is_some_and(|r| r * 1000 <= now_ms) => "0".to_owned(),
+            Some(s) => format!("{:.0}", s.used_percent),
+            None => "-".to_owned(),
         };
         let mut part = format!("{label} {}/{}%", pct(five), pct(week));
         if let Some(history) = history
@@ -185,7 +187,7 @@ mod tests {
         let history = predict::by_key(&all);
         let line = compact(None, &latest, &history, NOW);
         assert!(line.starts_with("5h/7d · Claude 60/36% ("), "{line}");
-        assert!(line.contains(" 바닥) · GPT -/40% · Gemini 5/27%"), "{line}");
+        assert!(line.contains(" 바닥) · GPT 0/40% · Gemini 5/27%"), "{line}");
         assert_eq!(line.matches("Claude").count(), 1, "{line}");
         assert_eq!(history_since(&latest, NOW), Some(NOW - 60 * MIN));
         assert_eq!(compact(None, &Latest::default(), &history, NOW), "");

@@ -41,13 +41,15 @@ pub fn due(state: &State, now_ms: i64, force: bool) -> bool {
 pub fn read(auth: &Path, now_ms: i64) -> Result<Vec<Sample>, String> {
     let key = key(auth)?;
     let (status, body) = get(&key)?;
-    drop(key);
-    match status {
+    let result = match status {
         200 => parse(&body, now_ms),
         401 => Err("OpenCode가 Go 키를 받지 않음 (401) — `opencode auth login`으로 다시 로그인".to_owned()),
-        403 => Err(format!("OpenCode Go 사용 불가 (403): {}", server_message(&body))),
+        // the server's reason, unless it repeats the key
+        403 => Err(format!("OpenCode Go 사용 불가 (403): {}", server_message(&body, &key))),
         code => Err(format!("OpenCode 응답 {code}")),
-    }
+    };
+    drop(key);
+    result
 }
 
 /// The `opencode-go` key from OpenCode's login file.
@@ -62,12 +64,15 @@ fn key(auth: &Path) -> Result<String, String> {
         .ok_or_else(|| "OpenCode Go 키 없음 — `opencode auth login`으로 Go에 로그인".to_owned())
 }
 
-/// The error message OpenCode sent (`{"error": {"message": …}}`), cut short; never echoes the request.
-fn server_message(body: &[u8]) -> String {
+/// The error message OpenCode sent (`{"error": {"message": …}}`), cut short; dropped if it contains the key.
+fn server_message(body: &[u8], key: &str) -> String {
     let msg = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| "이유 없음".to_owned());
+        .unwrap_or_default();
+    if msg.is_empty() || msg.contains(key) {
+        return "이유 없음".to_owned();
+    }
     msg.chars().take(120).collect()
 }
 
@@ -111,8 +116,9 @@ fn get(key: &str) -> Result<(u32, Vec<u8>), String> {
 
     use windows_sys::Win32::Networking::WinHttp::{
         INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
         WinHttpSetTimeouts,
     };
 
@@ -149,7 +155,7 @@ fn get(key: &str) -> Result<(u32, Vec<u8>), String> {
         if session.0.is_null() {
             return Err(fail("open"));
         }
-        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 15_000);
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 15_000);
         let host = wide(HOST);
         let connect = Handle(WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0));
         if connect.0.is_null() {
@@ -167,6 +173,17 @@ fn get(key: &str) -> Result<(u32, Vec<u8>), String> {
         ));
         if request.0.is_null() {
             return Err(fail("request"));
+        }
+        // the key goes to opencode.ai only: a redirect is an answer, not somewhere to send it
+        let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&never as *const u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err(fail("redirect policy"));
         }
         let mut headers: Vec<u16> = format!("Authorization: Bearer {key}\r\nAccept: application/json\r\n")
             .encode_utf16()
@@ -257,8 +274,11 @@ mod tests {
         std::fs::write(&auth, r#"{"other":{"type":"api","key":"sk-other"}}"#).unwrap();
         let e = key(&auth).unwrap_err();
         assert!(!e.contains("sk-"), "{e}");
-        assert!(server_message(br#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#)
-            .contains("subscription"));
+        let body =
+            br#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#;
+        assert!(server_message(body, "sk-go").contains("subscription"));
+        let echo = br#"{"error":{"message":"Invalid key sk-go"}}"#;
+        assert!(!server_message(echo, "sk-go").contains("sk-go"));
     }
 
     #[test]
