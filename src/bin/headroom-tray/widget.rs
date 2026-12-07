@@ -185,7 +185,12 @@ impl Widget {
                 DestroyWindow(hwnd);
             }
         }
-        with(|s| s.dirty = true);
+        with(|s| {
+            s.dirty = true;
+            // a destroyed window gets no WM_MOUSELEAVE
+            s.hover = false;
+            s.tracking = false;
+        });
     }
 
     /// Docks into the taskbar: makes the window when needed (also after explorer restarted), positions and
@@ -209,6 +214,7 @@ impl Widget {
             let job = with(|s| {
                 let lh = panel_layout::widget_height((f64::from(tbr.h) / scale).round() as i32);
                 if s.dirty || s.scale != scale || s.dark != dark || s.layout.h != lh {
+                    s.dirty = true;
                     s.layout = panel_layout::widget_layout(&s.groups, lh, s.compact, s.bars);
                 }
                 s.scale = scale;
@@ -234,6 +240,8 @@ impl Widget {
                 with(|s| {
                     s.hwnd = hwnd;
                     s.made_for = WidgetMode::Taskbar;
+                    s.hover = false;
+                    s.tracking = false;
                 });
             }
             // taskbar client coordinates: the right end of the task area, centred vertically
@@ -284,6 +292,7 @@ impl Widget {
             let dark = system_dark();
             let job = with(|s| {
                 if s.dirty || s.scale != scale || s.dark != dark || s.made_for != WidgetMode::Floating {
+                    s.dirty = true;
                     s.layout = panel_layout::widget_layout(&s.groups, 32, s.compact, s.bars);
                 }
                 s.scale = scale;
@@ -310,6 +319,8 @@ impl Widget {
                     s.hwnd = hwnd;
                     s.made_for = WidgetMode::Floating;
                     s.dirty = true;
+                    s.hover = false;
+                    s.tracking = false;
                 });
             }
             let gap = px(FLOAT_GAP, scale);

@@ -513,8 +513,10 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
             vendor: g.vendor,
         });
         x += 22;
-        for (j, row) in g.rows.iter().take(2).enumerate() {
-            let y = 1 + j as i32 * row_h;
+        for row in g.rows.iter().take(2) {
+            // the 5-hour row on top, the weekly one below, even when only one of them was reported
+            let slot = if row.label == "5시간" { 0 } else { 1 };
+            let y = 1 + slot * row_h;
             let pct = row.used.map_or_else(|| "–".to_owned(), |u| format!("{u:.0}%"));
             l.items.push(text(
                 Rect::new(x, y, 28, row_h),
@@ -541,7 +543,8 @@ pub fn widget_layout(groups: &[PanelGroup], h: i32, compact: bool, bars: BarStyl
         }
         x += if compact { 72 } else { 119 };
     }
-    l.w = x + 4;
+    // nothing to show: no window at all, not an empty stub
+    l.w = if cells.is_empty() { 0 } else { x + 4 };
     l.hits.push((Rect::new(0, 0, l.w, h), Hit::Pin));
     l
 }
@@ -743,6 +746,21 @@ mod tests {
                 .iter()
                 .all(|i| !matches!(i, Item::Text { font: Font::Tiny, .. }))
         );
+        // a weekly-only reading keeps the lower row
+        let mut weekly = group("Claude", 2);
+        weekly.rows.remove(0);
+        let w = widget_layout(&[weekly], 36, false, BarStyle::Segments);
+        let ys: Vec<i32> = w
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text {
+                    r, font: Font::Number, ..
+                } => Some(r.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys, [1 + (36 - 2) / 2]);
         assert_eq!(widget_height(40), 36);
         assert_eq!(widget_height(30), 26);
     }

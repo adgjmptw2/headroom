@@ -85,7 +85,11 @@ impl UiConfig {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("toml.tmp");
+        // a name of its own per save: two sessions sharing the folder never write into the same temporary file
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = path.with_extension(format!("toml.{}.{nanos}.tmp", std::process::id()));
         std::fs::write(&tmp, text)?;
         store::replace_file(&tmp, path)
     }

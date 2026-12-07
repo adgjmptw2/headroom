@@ -4,7 +4,7 @@
 //! pinned panel steps aside while a full-screen app or a game runs. Everything here runs on the tray thread; the
 //! bitmap exists only while drawing (Windows keeps its own copy).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -23,13 +23,17 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows_sys::Win32::UI::Shell::{
+    QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, LoadCursorW,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible,
+    LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_SETCURSOR, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::draw::{self, Box2, Canvas, Font, Theme};
@@ -248,7 +252,9 @@ impl Panel {
     pub fn open(&self, icon: Option<Rect>) {
         let anchor = icon.filter(|r| r.w > 0 && r.h > 0).unwrap_or_else(cursor_rect);
         let saved = with(|s| s.ui.panel_pos.filter(|_| s.ui.pinned)).flatten();
-        let Some(screen) = screen_at(saved.map_or(anchor, |p| Rect::new(p.0, p.1, 1, 1))) else {
+        // the monitor under the card's middle, not under the shadow's corner
+        let (w, h) = with(|s| s.window_size()).unwrap_or((0, 0));
+        let Some(screen) = screen_at(saved.map_or(anchor, |p| Rect::new(p.0 + w / 2, p.1 + h / 2, 1, 1))) else {
             return;
         };
         let job = with(|s| {
@@ -440,17 +446,31 @@ fn present(hwnd: HWND, c: &Canvas, pos: (i32, i32)) -> bool {
 
 /// Saves the settings off the tray thread; saves run one at a time and the newest wins.
 fn save_ui(ui: UiConfig) {
-    static NEWEST: Mutex<Option<UiConfig>> = Mutex::new(None);
+    // the tray thread only ever holds NEWEST for a moment; the file is written under WRITING
     if let Ok(mut n) = NEWEST.lock() {
         *n = Some(ui);
     }
-    std::thread::spawn(|| {
-        if let Ok(mut n) = NEWEST.lock()
-            && let Some(ui) = n.take()
-        {
-            let _ = ui.save_to(&ui_config::path());
-        }
-    });
+    std::thread::spawn(write_newest);
+}
+
+/// The newest settings not yet written.
+static NEWEST: Mutex<Option<UiConfig>> = Mutex::new(None);
+/// Held while writing, so writes happen one at a time and the newest is written last.
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn write_newest() {
+    let Ok(_w) = WRITING.lock() else {
+        return;
+    };
+    let ui = NEWEST.lock().ok().and_then(|mut n| n.take());
+    if let Some(ui) = ui {
+        let _ = ui.save_to(&ui_config::path());
+    }
+}
+
+/// On exit: writes a settings change that has not been written yet (waits for a write in progress).
+pub fn flush_settings() {
+    write_newest();
 }
 
 /// What a click on `hit` does.
@@ -538,10 +558,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         // the scale changed under an open panel: close it; the next open measures the monitor again
+        // dragged onto a monitor with another scale: draw it again at that scale where it is now
         WM_DPICHANGED => {
-            dismiss(hwnd);
+            let mut wr: RECT = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: a query on our own window.
+            unsafe { GetWindowRect(hwnd, &mut wr) };
+            let screen = screen_at(rect_of(wr));
+            with(|s| {
+                if let Some(sc) = screen {
+                    s.screen = sc;
+                }
+                s.relayout();
+                s.pos = (wr.left, wr.top);
+            });
+            redraw(hwnd, false);
             0
         }
+        // a pinned panel is used beside other work: clicking it must not take the keyboard from it
+        WM_MOUSEACTIVATE if with(|s| s.ui.pinned).unwrap_or(false) => MA_NOACTIVATE as LRESULT,
         // the header (without its buttons) drags the window
         WM_NCHITTEST => {
             let (sx, sy) = lparam_xy(lp);
@@ -569,7 +608,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             };
             // SAFETY: a query on our own window.
             unsafe { GetWindowRect(hwnd, &mut wr) };
+            // the panel may now be on another monitor: later layouts must use that one's work area
+            let screen = screen_at(rect_of(wr));
             let ui = with(|s| {
+                if let Some(sc) = screen {
+                    s.screen = sc;
+                }
                 s.pos = (wr.left, wr.top);
                 s.ui.panel_pos = Some(s.pos);
                 s.ui.clone()
@@ -691,17 +735,44 @@ fn screen_at(r: Rect) -> Option<Screen> {
     }
 }
 
-/// A borderless window (no title bar) covering its whole monitor is in the foreground: a game, a video, a slide
-/// show. Maximized windows keep their title bar, so they do not count even with an auto-hidden taskbar.
+thread_local! {
+    /// The last full-screen window seen in the foreground: overlays stay hidden while it is still full screen, even
+    /// when focus moves to another monitor.
+    static BLOCKER: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+/// A full-screen app (a game, a video, a slide show) is showing: overlays stay out of its way.
 pub(crate) fn fullscreen_app(own: HWND) -> bool {
-    // SAFETY: plain queries on the foreground window with valid out-pointers.
+    // what Windows itself uses to hold notifications back: exclusive full-screen games, presentations
+    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+    // SAFETY: one out-value.
+    if unsafe { SHQueryUserNotificationState(&mut state) } == 0
+        && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    {
+        return true;
+    }
+    // SAFETY: plain queries on other windows.
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.is_null() && fg != own && covers_monitor(fg) {
+        BLOCKER.set(fg);
+        return true;
+    }
+    let b = BLOCKER.get();
+    // SAFETY: plain queries; a stale handle just fails them.
+    if !b.is_null() && unsafe { IsWindow(b) != 0 && IsWindowVisible(b) != 0 && IsIconic(b) == 0 } && covers_monitor(b) {
+        return true;
+    }
+    BLOCKER.set(null_mut());
+    false
+}
+
+/// A borderless window (no title bar) covering its whole monitor. Maximized windows keep their title bar, so they
+/// do not count even with an auto-hidden taskbar.
+fn covers_monitor(w: HWND) -> bool {
+    // SAFETY: plain queries with valid out-pointers.
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() || fg == own {
-            return false;
-        }
         let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
         let name = String::from_utf16_lossy(&cls[..n]);
         if matches!(
             name.as_str(),
@@ -709,16 +780,16 @@ pub(crate) fn fullscreen_app(own: HWND) -> bool {
         ) {
             return false;
         }
-        if GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+        if GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
             return false;
         }
         let mut wr: RECT = std::mem::zeroed();
-        if GetWindowRect(fg, &mut wr) == 0 {
+        if GetWindowRect(w, &mut wr) == 0 {
             return false;
         }
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
             return false;
         }
         let m = mi.rcMonitor;

@@ -238,8 +238,9 @@ mod app {
             }
             widget.tick();
         }
-        // give the task buttons their room back
         widget.remove_window();
+        // a settings change not yet on disk
+        crate::panel::flush_settings();
     }
 
     /// One tray per user session (a named mutex, kept for the life of the process).
