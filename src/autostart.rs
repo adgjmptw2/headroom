@@ -46,11 +46,14 @@ mod imp {
         ok && len > 0 && buf[0] % 2 == 1
     }
 
-    /// Forgets Task Manager's on/off for our entry (turning it on here means on).
-    pub fn clear_task_manager() {
+    /// Forgets Task Manager's on/off for our entry (turning it on here means on); not there is fine.
+    pub fn clear_task_manager() -> Result<(), String> {
         let (key, name) = (wide(APPROVED), wide(super::NAME));
-        // SAFETY: deletes one value of the user's own key; missing is fine.
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+        // SAFETY: deletes one value of the user's own key.
+        match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) } {
+            0 | 2 => Ok(()),
+            e => Err(format!("작업 관리자의 시작 프로그램 설정을 지우지 못함 (오류 {e})")),
+        }
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -133,7 +136,7 @@ pub fn set(on: bool, tray: &Path) -> Result<(), String> {
         }
         imp::write(on.then(|| command_for(tray)).as_deref())?;
         if on {
-            imp::clear_task_manager();
+            imp::clear_task_manager()?;
         }
         Ok(())
     }

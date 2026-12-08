@@ -74,7 +74,7 @@ pub fn entries(views: &[AccountView], cache: &Cache, now_ms: i64) -> Vec<Entry> 
                 .get(&key)
                 .map(|v| {
                     v.iter()
-                        .filter(|p| p.resets_at.is_none_or(|r| r * 1000 > p.t))
+                        .filter(|p| p.t <= now_ms && p.resets_at.is_none_or(|r| r * 1000 > p.t))
                         .copied()
                         .collect()
                 })

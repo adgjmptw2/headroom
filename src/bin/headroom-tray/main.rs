@@ -132,7 +132,7 @@ mod app {
         });
         let mut view = tray_view::build(&[], &[], time::now_ms());
         let mut icon_size = icon::size();
-        // started at log-in the taskbar may not be there yet: keep trying for half a minute
+        // started at log-in the taskbar may not be there yet: keep trying for two minutes
         let mut tries = 0;
         let tray = loop {
             let built = TrayIconBuilder::new()
@@ -143,7 +143,7 @@ mod app {
                 .build();
             match built {
                 Ok(t) => break t,
-                Err(_) if tries < 30 => {
+                Err(_) if tries < 120 => {
                     tries += 1;
                     std::thread::sleep(Duration::from_secs(1));
                 }

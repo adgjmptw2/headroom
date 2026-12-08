@@ -157,8 +157,13 @@ pub fn forecast(points: &[Point], vendor: Vendor, window: &str, now_ms: i64) -> 
     predict::forecast(&history, now_ms)
 }
 
+/// Two readings of the same window: reset times a moment apart, or neither has one (nothing says it reset).
 fn same_reset(a: &Point, b: &Point) -> bool {
-    matches!((a.resets_at, b.resets_at), (Some(x), Some(y)) if (x - y).abs() <= predict::SAME_RESET_S)
+    match (a.resets_at, b.resets_at) {
+        (Some(x), Some(y)) => (x - y).abs() <= predict::SAME_RESET_S,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// How the line reaches a corner from the one before.
@@ -209,7 +214,7 @@ pub fn segments(points: &[Point], window: &str, now: i64) -> Vec<Segment> {
         // the window began empty, when that was after the line before
         let start = p.reset_ms().map(|r| r - len);
         match start {
-            Some(s) if s < p.t && p.used > 0.0 && prev.is_none_or(|q| s >= q.t) => {
+            Some(s) if s < p.t && prev.is_none_or(|q| s >= q.t) => {
                 pts.push((s, 0.0, Edge::Seen));
                 pts.push((p.t, p.used, edge(s, p.t, false)));
             }
@@ -365,10 +370,13 @@ pub fn fixed(t0: i64, t1: i64, now: i64) -> View {
 
 /// Zoomed by `factor` (below 1: closer) around `at`, which stays where it is on the screen.
 pub fn zoom(f: &Frame, at: i64, factor: f64) -> View {
+    let (d0, d1) = domain(f.now);
+    let span = (f.t1 - f.t0).max(1);
+    // the length first (never shorter than the least, never longer than all), then placed around the pointer
+    let len = ((span as f64 * factor.max(0.0)).round() as i64).clamp(MIN_VIEW_MS, (d1 - d0).max(MIN_VIEW_MS));
     let at = at.clamp(f.t0, f.t1);
-    let a = at - ((at - f.t0) as f64 * factor).round() as i64;
-    let b = at + ((f.t1 - at) as f64 * factor).round() as i64;
-    fixed(a, b, f.now)
+    let a = at - ((at - f.t0) as f64 / span as f64 * len as f64).round() as i64;
+    fixed(a, a.saturating_add(len), f.now)
 }
 
 /// Moved by `dt` (the same length).
@@ -411,19 +419,37 @@ impl Brush {
         self.d0 + (((x - self.x0) / self.w.max(1.0)).clamp(0.0, 1.0) * (self.d1 - self.d0) as f64).round() as i64
     }
 
-    /// The handle's left and right x for the frame.
-    pub fn handle(&self, f: &Frame) -> (f64, f64) {
-        (self.x(f.t0), self.x(f.t1))
+    /// The handle's left and right x for the frame: at least `min_w` wide (a short view still has a handle to take),
+    /// inside the bar.
+    pub fn handle(&self, f: &Frame, min_w: f64) -> (f64, f64) {
+        let (mut a, mut b) = (self.x(f.t0), self.x(f.t1));
+        if b - a < min_w {
+            let mid = (a + b) / 2.0;
+            a = mid - min_w / 2.0;
+            b = mid + min_w / 2.0;
+        }
+        let (lo, hi) = (self.x0, self.x0 + self.w);
+        if a < lo {
+            b += lo - a;
+            a = lo;
+        }
+        if b > hi {
+            a -= b - hi;
+            b = hi;
+        }
+        (a, b)
     }
 
-    /// What a press at `x` takes hold of; `grip`: how near an edge counts as the edge.
-    pub fn grab(&self, f: &Frame, x: f64, grip: f64) -> Grab {
-        let (a, b) = self.handle(f);
-        if (x - a).abs() <= grip && (x - a).abs() <= (x - b).abs() {
+    /// What a press at `x` takes hold of; `grip`: how near an edge counts as the edge. A handle too narrow to tell its
+    /// edges from its middle is only moved.
+    pub fn grab(&self, f: &Frame, x: f64, grip: f64, min_w: f64) -> Grab {
+        let (a, b) = self.handle(f, min_w);
+        let edges = b - a > 3.0 * grip;
+        if edges && (x - a).abs() <= grip {
             Grab::Left
-        } else if (x - b).abs() <= grip {
+        } else if edges && (x - b).abs() <= grip {
             Grab::Right
-        } else if x > a && x < b {
+        } else if x >= a && x <= b {
             Grab::Body
         } else {
             Grab::Track
@@ -726,16 +752,52 @@ mod tests {
     }
 
     #[test]
+    fn zooming_far_never_overflows_and_keeps_the_pointer_where_it_is() {
+        let now = T;
+        let f = View::Span(Span::Day).frame(now);
+        let (d0, d1) = domain(now);
+        let out = zoom(&f, now, 0.8f64.powi(-200)).frame(now);
+        assert_eq!((out.t0, out.t1), (d0, d1));
+        let tight = fixed(now - 30 * MIN, now - 15 * MIN, now).frame(now);
+        let z = zoom(&tight, tight.t0, 0.5).frame(now);
+        assert_eq!(
+            (z.t0, z.t1 - z.t0),
+            (tight.t0, MIN_VIEW_MS),
+            "the left edge under the pointer stays"
+        );
+    }
+
+    #[test]
+    fn readings_without_reset_times_make_one_line_and_a_zero_start_is_kept() {
+        let pts = [p(0, 10.0, None), p(5, 30.0, None)];
+        let segs = segments(&pts, "five_hour", T + 10 * MIN);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].pts.len(), 3);
+        let zero = [p(30, 0.0, Some(300))];
+        let segs = segments(&zero, "five_hour", T + 40 * MIN);
+        assert_eq!(
+            segs[0].pts[0],
+            (T, 0.0, Edge::Seen),
+            "the window's start, though nothing was used yet"
+        );
+    }
+
+    #[test]
     fn the_range_bar_tells_edges_handle_and_track_apart() {
         let now = T;
         let b = Brush::new(100.0, 600.0, now);
         let f = View::Span(Span::Week).frame(now);
-        let (l, r) = b.handle(&f);
+        let (l, r) = b.handle(&f, 10.0);
         assert!(l > 100.0 && r < 700.0 && l < r);
-        assert_eq!(b.grab(&f, l + 2.0, 6.0), Grab::Left);
-        assert_eq!(b.grab(&f, r - 2.0, 6.0), Grab::Right);
-        assert_eq!(b.grab(&f, (l + r) / 2.0, 6.0), Grab::Body);
-        assert_eq!(b.grab(&f, 101.0, 6.0), Grab::Track);
+        assert_eq!(b.grab(&f, l + 2.0, 6.0, 10.0), Grab::Left);
+        assert_eq!(b.grab(&f, r - 2.0, 6.0, 10.0), Grab::Right);
+        assert_eq!(b.grab(&f, (l + r) / 2.0, 6.0, 10.0), Grab::Body);
+        assert_eq!(b.grab(&f, 101.0, 6.0, 10.0), Grab::Track);
+        // a quarter hour is a fraction of a pixel: the handle is 10 wide and only moves
+        let short = fixed(now - 20 * MIN, now - 5 * MIN, now).frame(now);
+        let (l, r) = b.handle(&short, 10.0);
+        assert!((r - l - 10.0).abs() < 1e-9);
+        assert_eq!(b.grab(&short, (l + r) / 2.0 + 3.0, 6.0, 10.0), Grab::Body);
         assert!((b.t(b.x(now)) - now).abs() < 60_000);
     }
 

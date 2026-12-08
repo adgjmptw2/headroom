@@ -440,6 +440,8 @@ enum Drag {
     Brush { grab: Grab, x0: f64, frame: Frame },
 }
 
+/// The range bar's handle is never narrower than this (layout pixels).
+const HANDLE_MIN: f64 = 10.0;
 /// MK_CONTROL / MK_SHIFT in a mouse message's wParam.
 const MK_CONTROL: usize = 0x0008;
 const MK_SHIFT: usize = 0x0004;
@@ -793,10 +795,18 @@ impl Chart<'_> {
                 }
                 _ if on_ahead => format!("{} · {what} · 예상 {v:.0}%", chart::when(tm, off)),
                 _ => {
-                    // on a reading (within 3 pixels) the value is exact; between readings it is the line's
-                    let reach = (3.0 * s / w * (frame.t1 - frame.t0) as f64) as i64;
-                    let k = se.points.partition_point(|p| p.t < tm - reach);
-                    match se.points.get(k).filter(|p| p.t <= tm + reach) {
+                    // on a reading (the closest within 8 pixels) the value is exact; between readings it is the line's
+                    let reach = (8.0 * s / w * (frame.t1 - frame.t0) as f64) as i64;
+                    let (lo, hi) = (
+                        se.points.partition_point(|p| p.t < tm - reach),
+                        se.points.partition_point(|p| p.t <= tm + reach),
+                    );
+                    let dist = |p: &chart::Point| (xt(p.t) - px).hypot(yv(p.used) - py);
+                    let on = se.points[lo..hi.max(lo)]
+                        .iter()
+                        .min_by(|a, b| dist(a).total_cmp(&dist(b)))
+                        .filter(|p| dist(p) <= 8.0 * s);
+                    match on {
                         Some(p) => format!("{} · {what} · {:.1}%", chart::when(p.t, off), p.used),
                         None => format!("{} · {what} · ≈{v:.0}%", chart::when(tm, off)),
                     }
@@ -866,12 +876,8 @@ impl Chart<'_> {
         let x = br.x(now).floor() + 0.5;
         c.line((x, b.y0 + 3.0 * s), (x, b.y1 - 3.0 * s), s.max(1.0), t.text3, 1.0);
         let frame = self.shown.view.frame(now);
-        let (l, r) = br.handle(&frame);
-        let handle = Box2 {
-            x0: l.clamp(b.x0, b.x1 - 6.0 * s),
-            x1: r.clamp(b.x0 + 6.0 * s, b.x1).max(l + 6.0 * s),
-            ..b
-        };
+        let (l, r) = br.handle(&frame, HANDLE_MIN * s);
+        let handle = Box2 { x0: l, x1: r, ..b };
         c.round(handle, rad, if filled { t.seg_on } else { t.track }, 1.0);
         c.outline(handle, rad, s.max(1.0), t.border, None);
         let mid = ((handle.x0 + handle.x1) / 2.0).floor() + 0.5;
@@ -906,7 +912,7 @@ fn press(hwnd: HWND, x: i32, y: i32) {
             && let Some(br) = s.brush(now)
         {
             let fx = f64::from(x);
-            let mut grab = br.grab(&frame, fx, 6.0 * s.scale);
+            let mut grab = br.grab(&frame, fx, 6.0 * s.scale, HANDLE_MIN * s.scale);
             let mut from = frame;
             if grab == Grab::Track {
                 // the handle jumps under the pointer, then moves with it
@@ -1047,7 +1053,7 @@ fn wheel(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     unsafe { ScreenToClient(hwnd, &mut p) };
     let changed = with(|s| {
         s.wheel += delta;
-        let notches = s.wheel / 120;
+        let notches = (s.wheel / 120).clamp(-10, 10);
         s.wheel %= 120;
         if notches == 0 {
             return false;
@@ -1227,7 +1233,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if inside(s.brush_box(), p.x, p.y)
                     && let Some(br) = s.brush(now)
                 {
-                    let g = br.grab(&s.shown.view.frame(now), f64::from(p.x), 6.0 * s.scale);
+                    let g = br.grab(
+                        &s.shown.view.frame(now),
+                        f64::from(p.x),
+                        6.0 * s.scale,
+                        HANDLE_MIN * s.scale,
+                    );
                     return Some(if matches!(g, Grab::Left | Grab::Right) {
                         IDC_SIZEWE
                     } else {
