@@ -599,6 +599,7 @@ pub fn render(layout: &Layout, scale: f64, t: &Theme, hover: bool, floating: boo
                 Ink::Level(l) => t.level(*l),
                 Ink::Secondary | Ink::Tertiary => t.text2,
                 Ink::Primary | Ink::Accent => t.text,
+                Ink::Series(i) => t.series(*i),
             };
             pieces.push((b(r), colour));
         }

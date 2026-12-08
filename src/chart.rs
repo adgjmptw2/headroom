@@ -1,10 +1,11 @@
-//! The analysis window's chart, pure so it is tested without a screen: an account window's readings as a step line
-//! (a value holds until the next reading; a reset drops it to 0 at the reset time), thinned to the pixels it is drawn
-//! on, the forecast from now, the time labels and the value under the pointer.
+//! The analysis window's chart, pure so it is tested without a screen: each account window's readings as a line
+//! (straight from reading to reading, dim across a long unseen stretch, held to now), one line per window (a reset ends
+//! it), the forecast ahead of now, the time shown and how zooming and the range bar move it, time labels, and which
+//! line the pointer is on.
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 use crate::model::{Sample, Vendor, window_rank};
 use crate::predict::{self, Confidence, Forecast, Outlook};
@@ -40,8 +41,8 @@ impl Span {
     pub fn label(self) -> &'static str {
         match self {
             Span::Day => "1일",
-            Span::Week => "7일",
-            Span::Month => "30일",
+            Span::Week => "1주",
+            Span::Month => "1달",
         }
     }
 
@@ -160,87 +161,111 @@ fn same_reset(a: &Point, b: &Point) -> bool {
     matches!((a.resets_at, b.resets_at), (Some(x), Some(y)) if (x - y).abs() <= predict::SAME_RESET_S)
 }
 
-/// The corners of the step line from the first reading to `now`, and the reset times on it. A value holds until the
-/// next reading; when the window reset in between it drops to 0 at the reset time. A reading taken after its own
-/// window ended (a session that has not asked anything since) says nothing about the window now and is left out.
-pub fn steps(points: &[Point], now: i64) -> (Vec<(i64, f64)>, Vec<i64>) {
-    let mut c: Vec<(i64, f64)> = Vec::with_capacity(points.len() * 2 + 4);
-    let mut resets = Vec::new();
-    let mut prev: Option<&Point> = None;
-    let mut drop_at = |c: &mut Vec<(i64, f64)>, r: i64, held: f64| {
-        c.push((r, held));
-        c.push((r, 0.0));
-        resets.push(r);
+/// How the line reaches a corner from the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// Readings close together, or the value did not change: drawn as measured.
+    Seen,
+    /// A long stretch with no reading across which the value changed (somewhere unseen in it), or a value held past
+    /// the last reading for a while: drawn dim.
+    Unseen,
+}
+
+/// One window's line, straight from reading to reading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    /// Corners in time order with the edge into each (the first one's is `Seen`).
+    pub pts: Vec<(i64, f64, Edge)>,
+    /// The window reset: the line stops at its last reading, marked hollow.
+    pub ended: bool,
+}
+
+/// One line per window from `points` (oldest first) up to `now`. A window starts at 0 (its reset time minus its
+/// length) when that is after the line before; readings close together are joined as measured, a change across a long
+/// unseen stretch dimly; the window still running holds its last value to now (dim when that reading is old); a window
+/// that reset ends at its last reading.
+pub fn segments(points: &[Point], window: &str, now: i64) -> Vec<Segment> {
+    let gap = predict::gap_ms(window);
+    let len = predict::window_ms(window);
+    let edge = |a: i64, b: i64, same: bool| {
+        if b - a <= gap || same { Edge::Seen } else { Edge::Unseen }
     };
-    for p in points
-        .iter()
-        .filter(|p| p.t <= now && p.reset_ms().is_none_or(|r| r > p.t))
-    {
-        if let Some(q) = prev {
-            let mut held = q.used;
-            if let Some(r) = q.reset_ms().filter(|r| *r <= p.t && !same_reset(q, p)) {
-                drop_at(&mut c, r, held);
-                held = 0.0;
+    let mut out: Vec<Segment> = Vec::new();
+    let mut prev: Option<&Point> = None;
+    for p in points.iter().filter(|p| p.t <= now) {
+        let new_window = prev.is_none_or(|q| !same_reset(q, p) || q.reset_ms().is_some_and(|r| r <= p.t));
+        if !new_window {
+            let q = prev.expect("a window goes on from a reading");
+            if let Some(seg) = out.last_mut() {
+                seg.pts.push((p.t, p.used, edge(q.t, p.t, p.used == q.used)));
             }
-            if held != p.used {
-                c.push((p.t, held));
-            }
+            prev = Some(p);
+            continue;
         }
-        c.push((p.t, p.used));
+        if let (Some(seg), Some(q)) = (out.last_mut(), prev) {
+            seg.ended = q.reset_ms().is_some_and(|r| r <= p.t);
+        }
+        let mut pts = Vec::new();
+        // the window began empty, when that was after the line before
+        let start = p.reset_ms().map(|r| r - len);
+        match start {
+            Some(s) if s < p.t && p.used > 0.0 && prev.is_none_or(|q| s >= q.t) => {
+                pts.push((s, 0.0, Edge::Seen));
+                pts.push((p.t, p.used, edge(s, p.t, false)));
+            }
+            _ => pts.push((p.t, p.used, Edge::Seen)),
+        }
+        out.push(Segment { pts, ended: false });
         prev = Some(p);
     }
-    if let Some(q) = prev {
-        let mut held = q.used;
-        if let Some(r) = q.reset_ms().filter(|r| *r <= now) {
-            drop_at(&mut c, r, held);
-            held = 0.0;
+    if let (Some(seg), Some(q)) = (out.last_mut(), prev) {
+        if q.reset_ms().is_some_and(|r| r <= now) {
+            seg.ended = true;
+        } else if now > q.t {
+            let stale = now - q.t > predict::STALE_AFTER_MS;
+            seg.pts
+                .push((now, q.used, if stale { Edge::Unseen } else { Edge::Seen }));
         }
-        c.push((now, held));
     }
-    (c, resets)
+    out
 }
 
-/// The value the step line holds at `t`; `None` before its first corner.
-pub fn value_at(corners: &[(i64, f64)], t: i64) -> Option<f64> {
-    let k = corners.partition_point(|c| c.0 <= t);
-    (k > 0).then(|| corners[k - 1].1)
-}
-
-/// The corners inside `t0..=t1`, at most four per pixel column of `cols` (first, lowest, highest, last), so a month of
-/// readings draws as fast as a day's without losing a jump. The value held at `t0` starts the line.
-pub fn thin(corners: &[(i64, f64)], t0: i64, t1: i64, cols: usize) -> Vec<(i64, f64)> {
-    let mut out = Vec::new();
-    if corners.is_empty() || t1 <= t0 || cols == 0 {
-        return out;
+/// The corners of a line inside `t0..=t1` (and one beyond each side, so it reaches the edges), at most four per pixel
+/// column of `cols` (first, lowest, highest, last), so a month draws as fast as a day without losing a jump. A dropped
+/// corner's `Unseen` edge carries to the next one kept.
+pub fn thin(line: &[(i64, f64, Edge)], t0: i64, t1: i64, cols: usize) -> Vec<(i64, f64, Edge)> {
+    if line.is_empty() || t1 <= t0 || cols == 0 {
+        return Vec::new();
     }
-    let k = corners.partition_point(|c| c.0 <= t0);
-    if k > 0 {
-        out.push((t0, corners[k - 1].1));
-    }
-    let end = corners.partition_point(|c| c.0 <= t1);
-    let rest = &corners[k.min(end)..end];
+    let a = line.partition_point(|c| c.0 < t0).saturating_sub(1);
+    let b = (line.partition_point(|c| c.0 <= t1) + 1).min(line.len());
+    let part = &line[a..b];
     let col = |t: i64| ((t - t0) as f64 / (t1 - t0) as f64 * cols as f64).floor() as i64;
+    let mut out = Vec::with_capacity(part.len().min(4 * cols + 4));
     let mut i = 0;
-    while i < rest.len() {
-        let c = col(rest[i].0);
-        let j = i + rest[i..].partition_point(|p| col(p.0) == c);
-        let run = &rest[i..j];
+    while i < part.len() {
+        let c = col(part[i].0);
+        let j = i + part[i..].partition_point(|p| col(p.0) == c);
+        let run = &part[i..j];
         if run.len() <= 4 {
             out.extend_from_slice(run);
         } else {
             let by = |f: fn(f64, f64) -> bool| {
                 (0..run.len())
-                    .reduce(|a, b| if f(run[b].1, run[a].1) { b } else { a })
+                    .reduce(|x, y| if f(run[y].1, run[x].1) { y } else { x })
                     .unwrap_or(0)
             };
-            let mut idx = [0, by(|a, b| a < b), by(|a, b| a > b), run.len() - 1];
-            idx.sort_unstable();
-            let mut last = usize::MAX;
-            for ix in idx {
-                if ix != last {
-                    out.push(run[ix]);
-                    last = ix;
+            let mut keep = [0, by(|x, y| x < y), by(|x, y| x > y), run.len() - 1];
+            keep.sort_unstable();
+            let mut last: Option<usize> = None;
+            for k in keep {
+                if last == Some(k) {
+                    continue;
                 }
+                let from = last.map_or(k, |l| l + 1);
+                let unseen = run[from..=k].iter().any(|p| p.2 == Edge::Unseen);
+                out.push((run[k].0, run[k].1, if unseen { Edge::Unseen } else { Edge::Seen }));
+                last = Some(k);
             }
         }
         i = j;
@@ -248,7 +273,7 @@ pub fn thin(corners: &[(i64, f64)], t0: i64, t1: i64, cols: usize) -> Vec<(i64, 
     out
 }
 
-/// The time the chart shows: `span` back from now and a quarter of it ahead, for the forecast.
+/// The time the chart shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub t0: i64,
@@ -257,6 +282,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// `span` back from now and a quarter of it ahead, for the forecast.
     pub fn new(span: Span, now: i64) -> Frame {
         Frame {
             t0: now - span.ms(),
@@ -267,7 +293,7 @@ impl Frame {
 
     /// `t` across a width `w` starting at `x0`.
     pub fn x(&self, t: i64, x0: f64, w: f64) -> f64 {
-        x0 + (t - self.t0) as f64 / (self.t1 - self.t0) as f64 * w
+        x0 + (t - self.t0) as f64 / (self.t1 - self.t0).max(1) as f64 * w
     }
 
     /// The time at `x`.
@@ -283,6 +309,126 @@ impl Frame {
 /// A use of `used` % across a height `h` starting at `y0` (100 % at the top).
 pub fn y(used: f64, y0: f64, h: f64) -> f64 {
     y0 + h * (1.0 - used.clamp(0.0, 100.0) / 100.0)
+}
+
+/// What the chart shows: a span back from now (moving with it), or a stretch zoomed to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    Span(Span),
+    Fixed { t0: i64, t1: i64 },
+}
+
+/// The shortest stretch one can zoom to.
+pub const MIN_VIEW_MS: i64 = 15 * MIN;
+
+impl View {
+    pub fn frame(&self, now: i64) -> Frame {
+        match *self {
+            View::Span(s) => Frame::new(s, now),
+            View::Fixed { t0, t1 } => Frame { t0, t1, now },
+        }
+    }
+
+    pub fn span(&self) -> Option<Span> {
+        match self {
+            View::Span(s) => Some(*s),
+            View::Fixed { .. } => None,
+        }
+    }
+}
+
+/// Everything the range bar covers: the kept days, and a week ahead (as far as a forecast reaches).
+pub fn domain(now: i64) -> (i64, i64) {
+    (now - KEEP_MS, now + Span::Month.ms() / 4)
+}
+
+/// `t0..t1` as a fixed view: at least [`MIN_VIEW_MS`] long and inside the domain (moved in whole when it sticks out).
+pub fn fixed(t0: i64, t1: i64, now: i64) -> View {
+    let (d0, d1) = domain(now);
+    let (mut a, mut b) = (t0.min(t1), t0.max(t1));
+    let len = (b - a).clamp(MIN_VIEW_MS, d1 - d0);
+    if b - a < len {
+        let mid = a + (b - a) / 2;
+        a = mid - len / 2;
+        b = a + len;
+    }
+    if a < d0 {
+        a = d0;
+        b = a + len;
+    }
+    if b > d1 {
+        b = d1;
+        a = b - len;
+    }
+    View::Fixed { t0: a, t1: b }
+}
+
+/// Zoomed by `factor` (below 1: closer) around `at`, which stays where it is on the screen.
+pub fn zoom(f: &Frame, at: i64, factor: f64) -> View {
+    let at = at.clamp(f.t0, f.t1);
+    let a = at - ((at - f.t0) as f64 * factor).round() as i64;
+    let b = at + ((f.t1 - at) as f64 * factor).round() as i64;
+    fixed(a, b, f.now)
+}
+
+/// Moved by `dt` (the same length).
+pub fn pan(f: &Frame, dt: i64) -> View {
+    fixed(f.t0 + dt, f.t1 + dt, f.now)
+}
+
+/// Where a press on the range bar landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grab {
+    /// The handle's left or right edge: resizes.
+    Left,
+    Right,
+    /// The handle: moves it.
+    Body,
+    /// The bar beside the handle: the handle jumps there, then moves.
+    Track,
+}
+
+/// The range bar: the whole domain across `w` pixels from `x0`, the view as a handle on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Brush {
+    pub x0: f64,
+    pub w: f64,
+    pub d0: i64,
+    pub d1: i64,
+}
+
+impl Brush {
+    pub fn new(x0: f64, w: f64, now: i64) -> Brush {
+        let (d0, d1) = domain(now);
+        Brush { x0, w, d0, d1 }
+    }
+
+    pub fn x(&self, t: i64) -> f64 {
+        self.x0 + (t - self.d0) as f64 / (self.d1 - self.d0).max(1) as f64 * self.w
+    }
+
+    pub fn t(&self, x: f64) -> i64 {
+        self.d0 + (((x - self.x0) / self.w.max(1.0)).clamp(0.0, 1.0) * (self.d1 - self.d0) as f64).round() as i64
+    }
+
+    /// The handle's left and right x for the frame.
+    pub fn handle(&self, f: &Frame) -> (f64, f64) {
+        (self.x(f.t0), self.x(f.t1))
+    }
+
+    /// What a press at `x` takes hold of; `grip`: how near an edge counts as the edge.
+    pub fn grab(&self, f: &Frame, x: f64, grip: f64) -> Grab {
+        let (a, b) = self.handle(f);
+        if (x - a).abs() <= grip && (x - a).abs() <= (x - b).abs() {
+            Grab::Left
+        } else if (x - b).abs() <= grip {
+            Grab::Right
+        } else if x > a && x < b {
+            Grab::Body
+        } else {
+            Grab::Track
+        }
+    }
 }
 
 /// The forecast drawn ahead of now: from the last value at now to 100 % when it runs out, or to the value it would
@@ -338,38 +484,116 @@ pub fn local_offset_ms(now_ms: i64) -> i64 {
         .map_or(0, |d| i64::from(d.offset().local_minus_utc()) * 1000)
 }
 
-/// Time labels along the bottom: every 3 hours over a day (the date at midnight), every day over a week, every 5
-/// days over a month. `offset_ms`: the local time's offset from UTC.
-pub fn ticks(frame: &Frame, span: Span, offset_ms: i64) -> Vec<(i64, String)> {
-    let step = match span {
-        Span::Day => 3 * HOUR,
-        Span::Week => DAY,
-        Span::Month => 5 * DAY,
-    };
+const WEEKDAYS: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
+
+fn local(t: i64, offset_ms: i64) -> Option<chrono::NaiveDateTime> {
+    DateTime::from_timestamp_millis(t + offset_ms).map(|d| d.naive_utc())
+}
+
+/// `12.08.(화) 16:58` in local time.
+pub fn when(t: i64, offset_ms: i64) -> String {
+    local(t, offset_ms).map_or_else(String::new, |d| {
+        format!(
+            "{:02}.{:02}.({}) {:02}:{:02}",
+            d.month(),
+            d.day(),
+            WEEKDAYS[d.weekday().num_days_from_monday() as usize],
+            d.hour(),
+            d.minute()
+        )
+    })
+}
+
+/// `12.08.(화)`.
+pub fn day(t: i64, offset_ms: i64) -> String {
+    local(t, offset_ms).map_or_else(String::new, |d| {
+        format!(
+            "{:02}.{:02}.({})",
+            d.month(),
+            d.day(),
+            WEEKDAYS[d.weekday().num_days_from_monday() as usize]
+        )
+    })
+}
+
+/// A time label along the bottom; `day` goes under it at local midnight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tick {
+    pub t: i64,
+    pub label: String,
+    pub day: Option<String>,
+}
+
+const STEPS: [i64; 11] = [
+    15 * MIN,
+    30 * MIN,
+    HOUR,
+    2 * HOUR,
+    3 * HOUR,
+    6 * HOUR,
+    12 * HOUR,
+    DAY,
+    2 * DAY,
+    5 * DAY,
+    7 * DAY,
+];
+
+/// Labels at round local times, the closest together that stay `min_px` apart across a width `w`: hours (`05시`, the
+/// date under midnight) or days (`9일(수)`).
+pub fn ticks(f: &Frame, w: f64, min_px: f64, offset_ms: i64) -> Vec<Tick> {
+    let span = (f.t1 - f.t0).max(1) as f64;
+    let step = STEPS
+        .iter()
+        .copied()
+        .find(|s| *s as f64 / span * w >= min_px)
+        .unwrap_or(7 * DAY);
     let mut out = Vec::new();
-    let mut local = (frame.t0 + offset_ms).div_euclid(step) * step + step;
-    while local - offset_ms <= frame.t1 {
-        let Some(d) = DateTime::from_timestamp_millis(local) else {
+    let mut at = (f.t0 + offset_ms).div_euclid(step) * step + step;
+    while at - offset_ms <= f.t1 {
+        let t = at - offset_ms;
+        let Some(d) = local(t, offset_ms) else {
             break;
         };
-        let fmt = if span == Span::Day && local.rem_euclid(DAY) != 0 {
-            "%H:%M"
+        let wd = WEEKDAYS[d.weekday().num_days_from_monday() as usize];
+        let tick = if step < DAY {
+            let label = if step < HOUR {
+                format!("{:02}:{:02}", d.hour(), d.minute())
+            } else {
+                format!("{:02}시", d.hour())
+            };
+            let day = (at.rem_euclid(DAY) == 0).then(|| format!("{}일({wd})", d.day()));
+            Tick { t, label, day }
         } else {
-            "%m/%d"
+            Tick {
+                t,
+                label: format!("{}일({wd})", d.day()),
+                day: None,
+            }
         };
-        out.push((local - offset_ms, d.naive_utc().format(fmt).to_string()));
-        local += step;
+        out.push(tick);
+        at += step;
     }
     out
 }
 
-/// What the pointer at `t` reads: the value held then, or the forecast's ahead of now (`true`).
-pub fn read_at(corners: &[(i64, f64)], ahead: Option<&Ahead>, t: i64, now: i64) -> Option<(f64, bool)> {
-    if t <= now {
-        value_at(corners, t).map(|v| (v, false))
-    } else {
-        ahead.and_then(|a| a.at(t)).map(|v| (v, true))
+/// Which line (pixel points, left to right) passes nearest the pointer at `(px, py)`, within `reach` pixels: its index
+/// and its height at the pointer.
+pub fn nearest(lines: &[Vec<(f64, f64)>], px: f64, py: f64, reach: f64) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (i, l) in lines.iter().enumerate() {
+        let k = l.partition_point(|p| p.0 < px);
+        let y = match (k.checked_sub(1).and_then(|a| l.get(a)), l.get(k)) {
+            (Some(a), Some(b)) if b.0 > a.0 => a.1 + (b.1 - a.1) * (px - a.0) / (b.0 - a.0),
+            (_, Some(b)) if (b.0 - px).abs() < 0.5 => b.1,
+            (Some(a), _) if (a.0 - px).abs() < 0.5 => a.1,
+            _ => continue,
+        };
+        let d = (y - py).abs();
+        if d <= reach && best.is_none_or(|b| d < b.2) {
+            best = Some((i, y, d));
+        }
     }
+    best.map(|(i, y, _)| (i, y))
 }
 
 #[cfg(test)]
@@ -384,62 +608,6 @@ mod tests {
             used,
             resets_at: reset_min.map(|r| (T + r * MIN) / 1000),
         }
-    }
-
-    #[test]
-    fn values_hold_until_the_next_reading_and_drop_at_a_reset() {
-        let pts = [
-            p(0, 10.0, Some(100)),
-            p(30, 40.0, Some(100)),
-            // the window reset at 100: a new one
-            p(160, 5.0, Some(400)),
-        ];
-        let (c, resets) = steps(&pts, T + 200 * MIN);
-        let at = |m: i64| value_at(&c, T + m * MIN).unwrap();
-        assert_eq!(at(0), 10.0);
-        assert_eq!(at(29), 10.0, "held until the next reading");
-        assert_eq!(at(99), 40.0);
-        assert_eq!(at(100), 0.0, "the reset empties it");
-        assert_eq!(at(159), 0.0);
-        assert_eq!(at(170), 5.0);
-        assert_eq!(resets, [T + 100 * MIN]);
-        assert_eq!(value_at(&c, T - 1), None, "nothing before the first reading");
-        // ends at now
-        assert_eq!(c.last(), Some(&(T + 200 * MIN, 5.0)));
-    }
-
-    #[test]
-    fn a_reset_after_the_last_reading_shows_and_old_window_readings_are_left_out() {
-        let pts = [
-            p(0, 60.0, Some(50)),
-            // read after its own window ended (an idle session): left out
-            p(70, 60.0, Some(50)),
-        ];
-        let (c, resets) = steps(&pts, T + 90 * MIN);
-        assert_eq!(resets, [T + 50 * MIN]);
-        assert_eq!(value_at(&c, T + 80 * MIN), Some(0.0));
-        // reset times a second apart are the same window: no drop
-        let pts = [p(0, 10.0, Some(300)), p(5, 20.0, Some(300))];
-        let jitter = Point {
-            resets_at: pts[1].resets_at.map(|r| r + 1),
-            ..pts[1]
-        };
-        let (_, resets) = steps(&[pts[0], jitter], T + 10 * MIN);
-        assert!(resets.is_empty());
-    }
-
-    #[test]
-    fn thinning_keeps_every_jump_and_at_most_four_corners_a_column() {
-        // 2,000 corners in one hour, a spike in the middle
-        let mut c: Vec<(i64, f64)> = (0..2000).map(|i| (T + i * 1800, 20.0 + (i % 7) as f64)).collect();
-        c[1000].1 = 95.0;
-        let out = thin(&c, T - HOUR, T + HOUR, 100);
-        assert!(out.len() <= 4 * 100 + 1, "{}", out.len());
-        assert!(out.iter().any(|p| p.1 == 95.0), "the spike survives");
-        assert!(out.windows(2).all(|w| w[0].0 <= w[1].0), "in time order");
-        // the value held at the left edge starts the line
-        let held = [(T - 2 * HOUR, 33.0), (T + 10 * MIN, 40.0)];
-        assert_eq!(thin(&held, T, T + HOUR, 60)[0], (T, 33.0));
     }
 
     #[test]
@@ -474,21 +642,149 @@ mod tests {
     }
 
     #[test]
-    fn labels_fall_on_local_hours_and_days() {
-        // a frame from 00:30 local (UTC+9) over one day
+    fn a_window_starts_empty_rises_reading_to_reading_and_ends_at_its_reset() {
+        // 5-hour window resetting at 300: began at 0; then a new window resetting at 700
+        let pts = [
+            p(10, 10.0, Some(300)),
+            p(20, 30.0, Some(300)),
+            // a long unseen stretch with a change
+            p(200, 60.0, Some(300)),
+            p(420, 5.0, Some(700)),
+        ];
+        let segs = segments(&pts, "five_hour", T + 430 * MIN);
+        assert_eq!(segs.len(), 2);
+        let first = &segs[0];
+        assert!(first.ended, "the first window reset");
+        assert_eq!(first.pts[0], (T, 0.0, Edge::Seen), "began empty at its start");
+        assert_eq!(first.pts[1].2, Edge::Seen);
+        assert_eq!(first.pts[3], (T + 200 * MIN, 60.0, Edge::Unseen));
+        assert_eq!(first.pts.last().unwrap().0, T + 200 * MIN, "stops at its last reading");
+        // the running window holds its value to now
+        let second = &segs[1];
+        assert!(!second.ended);
+        assert_eq!(second.pts.last(), Some(&(T + 430 * MIN, 5.0, Edge::Seen)));
+        // its start (400) is after the line before, so it begins at 0 too
+        assert_eq!(second.pts[0], (T + 400 * MIN, 0.0, Edge::Seen));
+    }
+
+    #[test]
+    fn an_old_last_reading_is_held_dimly_and_an_unchanged_value_is_seen() {
+        let pts = [p(0, 40.0, Some(290)), p(120, 40.0, Some(290))];
+        let segs = segments(&pts, "five_hour", T + 200 * MIN);
+        let s = &segs[0];
+        assert_eq!(s.pts[2].2, Edge::Seen, "no change across the gap: nothing unseen");
+        assert_eq!(
+            s.pts.last().unwrap().2,
+            Edge::Unseen,
+            "held for 80 minutes past the last reading"
+        );
+    }
+
+    #[test]
+    fn thinning_keeps_jumps_marks_unseen_stretches_and_reaches_the_edges() {
+        let mut line: Vec<(i64, f64, Edge)> = (0..2000)
+            .map(|i| (T + i * 1800, 20.0 + (i % 7) as f64, Edge::Seen))
+            .collect();
+        line[1000].1 = 95.0;
+        line[1001].2 = Edge::Unseen;
+        let out = thin(&line, T - HOUR, T + HOUR, 100);
+        assert!(out.len() <= 4 * 100 + 4, "{}", out.len());
+        assert!(out.iter().any(|p| p.1 == 95.0), "the spike survives");
+        assert!(
+            out.iter().any(|p| p.2 == Edge::Unseen),
+            "the unseen stretch is still marked"
+        );
+        assert!(out.windows(2).all(|w| w[0].0 <= w[1].0));
+        // one corner beyond each edge, so the line crosses them
+        let sparse = [
+            (T - 3 * HOUR, 10.0, Edge::Seen),
+            (T + 30 * MIN, 20.0, Edge::Seen),
+            (T + 3 * HOUR, 30.0, Edge::Seen),
+        ];
+        assert_eq!(thin(&sparse, T, T + HOUR, 60).len(), 3);
+    }
+
+    #[test]
+    fn zoom_and_pan_stay_inside_what_is_kept_and_never_shrink_below_a_quarter_hour() {
+        let now = T;
+        let f = View::Span(Span::Day).frame(now);
+        // zooming keeps the time under the pointer where it is
+        let at = now - 6 * HOUR;
+        let z = zoom(&f, at, 0.5).frame(now);
+        let before = (at - f.t0) as f64 / (f.t1 - f.t0) as f64;
+        let after = (at - z.t0) as f64 / (z.t1 - z.t0) as f64;
+        assert!((before - after).abs() < 1e-3);
+        assert_eq!(z.t1 - z.t0, (f.t1 - f.t0) / 2);
+        // never below 15 minutes, never outside the kept days
+        let tiny = fixed(now, now + MIN, now).frame(now);
+        assert_eq!(tiny.t1 - tiny.t0, MIN_VIEW_MS);
+        let (d0, d1) = domain(now);
+        let far = pan(&f, -40 * DAY).frame(now);
+        assert_eq!((far.t0, far.t1 - far.t0), (d0, f.t1 - f.t0), "moved in whole");
+        let wide = zoom(&f, now, 100.0).frame(now);
+        assert_eq!((wide.t0, wide.t1), (d0, d1));
+    }
+
+    #[test]
+    fn the_range_bar_tells_edges_handle_and_track_apart() {
+        let now = T;
+        let b = Brush::new(100.0, 600.0, now);
+        let f = View::Span(Span::Week).frame(now);
+        let (l, r) = b.handle(&f);
+        assert!(l > 100.0 && r < 700.0 && l < r);
+        assert_eq!(b.grab(&f, l + 2.0, 6.0), Grab::Left);
+        assert_eq!(b.grab(&f, r - 2.0, 6.0), Grab::Right);
+        assert_eq!(b.grab(&f, (l + r) / 2.0, 6.0), Grab::Body);
+        assert_eq!(b.grab(&f, 101.0, 6.0), Grab::Track);
+        assert!((b.t(b.x(now)) - now).abs() < 60_000);
+    }
+
+    #[test]
+    fn labels_are_round_local_times_far_enough_apart() {
         let off = 9 * HOUR;
-        let t0 = 1_796_601_600_000 - off + 30 * MIN; // 2026-12-07 00:30 local
+        // 2026-12-07 00:30 local (UTC+9), a day and a quarter wide over 900 pixels
+        let t0 = 1_796_601_600_000 - off + 30 * MIN;
         let f = Frame {
             t0,
             t1: t0 + DAY + 6 * HOUR,
             now: t0 + DAY,
         };
-        let ticks = ticks(&f, Span::Day, off);
-        assert_eq!(ticks[0].1, "03:00");
-        assert!(ticks.iter().any(|t| t.1 == "12/08"), "{ticks:?}");
-        assert!(ticks.iter().all(|t| t.0 > f.t0 && t.0 <= f.t1));
-        let week = Frame::new(Span::Week, t0);
-        assert!(super::ticks(&week, Span::Week, off).iter().all(|t| t.1.contains('/')));
+        let ticks = ticks(&f, 900.0, 60.0, off);
+        assert!(
+            ticks
+                .windows(2)
+                .all(|w| (w[1].t - w[0].t) as f64 / (f.t1 - f.t0) as f64 * 900.0 >= 60.0)
+        );
+        assert!(ticks.iter().all(|t| t.label.ends_with('시')), "{ticks:?}");
+        let midnight = ticks.iter().find(|t| t.day.is_some()).expect("a midnight");
+        assert_eq!(midnight.day.as_deref(), Some("8일(화)"));
+        let month = Frame {
+            t0: t0 - 29 * DAY,
+            t1: t0 + DAY,
+            now: t0,
+        };
+        assert!(
+            super::ticks(&month, 900.0, 60.0, off)
+                .iter()
+                .all(|t| t.label.ends_with(')'))
+        );
+        assert_eq!(when(t0, off), "12.07.(월) 00:30");
+    }
+
+    #[test]
+    fn the_pointer_finds_the_nearest_line_within_reach() {
+        let a = vec![(0.0, 100.0), (100.0, 0.0)];
+        let b = vec![(0.0, 50.0), (100.0, 50.0)];
+        let short = vec![(80.0, 10.0), (90.0, 10.0)];
+        let lines = [a, b, short];
+        assert_eq!(
+            nearest(&lines, 50.0, 48.0, 10.0),
+            Some((0, 50.0)),
+            "a tie goes to the first"
+        );
+        assert_eq!(nearest(&lines, 10.0, 88.0, 10.0), Some((0, 90.0)));
+        assert_eq!(nearest(&lines, 10.0, 20.0, 10.0), None, "nothing within reach");
+        assert_eq!(nearest(&lines, 85.0, 12.0, 10.0).map(|n| n.0), Some(2));
     }
 
     #[test]

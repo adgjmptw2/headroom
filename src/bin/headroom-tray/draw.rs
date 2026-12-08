@@ -207,6 +207,19 @@ impl Theme {
         }
     }
 
+    /// A chart line's colour: each tool its own hue (Claude orange, GPT green, Gemini blue, agy's other models
+    /// violet, OpenCode pink), a second account of it a second shade; deeper in light mode.
+    pub fn series(&self, i: u8) -> Rgb {
+        let dark = self.tint == [255, 255, 255];
+        const DARK: [u32; 10] = [
+            0xE8875B, 0xF2C66D, 0x4FD1A5, 0x9BE3C4, 0x6C9EF8, 0xA9C2FA, 0xB88CF2, 0xE47FC0, 0xF0A8D6, 0x9FA8B3,
+        ];
+        const LIGHT: [u32; 10] = [
+            0xC8602F, 0xA87710, 0x168F6A, 0x3BA585, 0x2F6FE0, 0x5A86E6, 0x8A55D6, 0xC04A9A, 0xD17BB4, 0x6B7684,
+        ];
+        hex(if dark { DARK } else { LIGHT }[usize::from(i) % 10])
+    }
+
     /// The empty part of a ring of this level.
     pub fn ring_track(&self, l: Level) -> Rgb {
         match (self.ring_tracks, l) {
@@ -396,20 +409,28 @@ impl Canvas {
         }
     }
 
-    /// Fills pixel columns `x0..` from `tops[i]` (fractional y) down to `base`, at `opacity`: the area under a curve.
-    pub fn fill_under(&mut self, x0: i32, tops: &[f64], base: f64, rgb: Rgb, opacity: f64) {
-        let (w, h) = (self.w, self.h);
-        let p = self.pixels();
-        for (i, top) in tops.iter().enumerate() {
-            let x = x0 + i as i32;
-            if x < 0 || x >= w || !top.is_finite() || *top >= base {
-                continue;
+    /// One piece of a dashed path from `a` to `b`: `phase` is how far into the dash pattern the path is, carried from
+    /// piece to piece so many short pieces still read as one dashed line.
+    pub fn dash(&mut self, a: (f64, f64), b: (f64, f64), width: f64, (on, off): (f64, f64), rgb: Rgb, phase: &mut f64) {
+        let len = (b.0 - a.0).hypot(b.1 - a.1);
+        let period = on + off;
+        if period <= 0.0 || !len.is_finite() {
+            return;
+        }
+        let at = |d: f64| {
+            let k = if len > 0.0 { d / len } else { 0.0 };
+            (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
+        };
+        let mut d = 0.0;
+        while d < len {
+            let p = phase.rem_euclid(period);
+            let step = if p < on { on - p } else { period - p };
+            let end = (d + step.max(1e-6)).min(len);
+            if p < on {
+                self.line(at(d), at(end), width, rgb, 1.0);
             }
-            for y in (top.floor() as i32).max(0)..(base.ceil() as i32).min(h) {
-                let (fy0, fy1) = (f64::from(y), f64::from(y) + 1.0);
-                let cover = (fy1.min(base) - fy0.max(*top)).clamp(0.0, 1.0);
-                over(p, ((y * w + x) * 4) as usize, rgb, cover * opacity);
-            }
+            *phase += end - d;
+            d = end;
         }
     }
 

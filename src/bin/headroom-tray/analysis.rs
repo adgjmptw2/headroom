@@ -1,19 +1,22 @@
-//! The analysis window: each account window's use over the last day, week or month as a step line, where it is
-//! headed (a dashed line from now), and the numbers behind it. A normal window (title bar, taskbar button, resizable)
-//! made when opened and destroyed when closed: its readings, bitmap and worker go with it. History is read on a
-//! worker thread, never on the tray thread; while open it is brought up to date once a minute, not while minimized.
+//! The analysis window: a card per account (its windows now, what is left, where it is headed) and one chart with
+//! every account's lines in its own colour (5-hour solid, longer windows dashed), the forecasts ahead of now, and the
+//! value under the pointer; drag across the chart to zoom, the wheel zooms too, the range bar below moves through the
+//! kept days, a double click goes back. A normal window (title bar, taskbar button, resizable) made when opened and
+//! destroyed when closed: its readings, bitmap and worker go with it. History is read on a worker thread, never on the
+//! tray thread; while open it is brought up to date once a minute, not while minimized.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use headroom::analysis_layout::{self, Entry, Input, MIN_H, MIN_W, OPEN_H, OPEN_W, Pick, Screen, Series};
-use headroom::chart::{self, Ahead, Cache, Frame, Span};
+use headroom::analysis_layout::{self, Entry, Input, MIN_H, MIN_W, OPEN_H, OPEN_W, Screen, Shown, window_name};
+use headroom::chart::{self, Ahead, Brush, Cache, Edge, Frame, Grab, Span, View};
 use headroom::config::{self, Config};
+use headroom::model::FIVE_HOUR;
 use headroom::panel_layout::{Hit, Rect};
+use headroom::predict::Confidence;
 use headroom::store::Store;
-use headroom::tray_view::{Level, level_of};
 use headroom::ui_config::{PanelStyle, UiConfig};
 use headroom::{game_guard, paths, report, time};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -21,18 +24,21 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWin
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, DT_CENTER, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, EndPaint, GdiFlush,
     GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY,
+    ScreenToClient,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetCursorPos, HICON,
-    HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW,
-    RegisterClassExW, SIZE_MINIMIZED, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    CS_DBLCLKS, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetCursorPos,
+    HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEWE, IsIconic, KillTimer,
+    LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassExW, SIZE_MINIMIZED, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::draw::{self, Box2, Canvas, Font, Theme};
@@ -68,11 +74,15 @@ struct State {
     /// Client size in pixels.
     size: (i32, i32),
     data: Option<Data>,
-    pick: Pick,
-    /// The first account the list shows (the wheel scrolls it).
-    first: usize,
-    /// Wheel movement not yet a whole row.
+    /// Which lines, which windows, what time.
+    shown: Shown,
+    /// The span a double click goes back to: the last one chosen.
+    preset: Span,
+    /// The first card in the strip.
+    card_first: usize,
+    /// Wheel movement not yet a whole notch.
     wheel: i32,
+    drag: Option<Drag>,
     /// The last layout drawn: what a click or the pointer is over.
     screen: Option<Screen>,
     /// The pointer, client pixels, while it is over the window.
@@ -147,6 +157,8 @@ fn show(ui: &UiConfig, activate: bool) {
         if !REGISTERED.get() {
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
+                // double clicks come as such: one on the chart goes back to the span
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(wndproc),
                 hInstance: inst,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -205,9 +217,11 @@ fn show(ui: &UiConfig, activate: bool) {
             scale,
             size: (0, 0),
             data: None,
-            pick: Pick::default(),
-            first: 0,
+            shown: Shown::default(),
+            preset: Span::Day,
+            card_first: 0,
             wheel: 0,
+            drag: None,
             screen: None,
             pointer: None,
             hover: None,
@@ -417,6 +431,34 @@ fn app_icon(size: i32, scale: f64) -> HICON {
     unsafe { CreateIcon(GetModuleHandleW(null()), n, n, 1, 32, mask.as_ptr(), bits.as_ptr()) }
 }
 
+/// A press being dragged.
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    /// Across the chart, choosing a stretch to zoom to: where it started and where the pointer is (client x).
+    Zoom { x0: f64, x1: f64 },
+    /// On the range bar: what it took hold of, where, and the view then.
+    Brush { grab: Grab, x0: f64, frame: Frame },
+}
+
+/// MK_CONTROL / MK_SHIFT in a mouse message's wParam.
+const MK_CONTROL: usize = 0x0008;
+const MK_SHIFT: usize = 0x0004;
+
+/// A point in client pixels.
+type Px = (f64, f64);
+
+/// One line drawn, for the pointer to find.
+struct Drawn {
+    entry: usize,
+    series: usize,
+    /// Pixel corners per window line, left to right.
+    lines: Vec<Vec<(f64, f64)>>,
+    /// How each corner of each line was reached.
+    kinds: Vec<Vec<Edge>>,
+    /// The forecast ahead of now and its pixel ends (the far one cut at the chart's edge).
+    ahead: Option<(Ahead, Px, Px)>,
+}
+
 impl State {
     /// Client pixels → layout pixels.
     fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
@@ -426,9 +468,22 @@ impl State {
         )
     }
 
+    fn entries(&self) -> &[Entry] {
+        self.data.as_ref().map_or(&[][..], |d| &d.entries[..])
+    }
+
     /// The chart's box in client pixels, when a chart is shown.
     fn plot(&self) -> Option<Box2> {
         self.screen.as_ref()?.plot.map(|p| Box2::of(&p, self.scale, 0))
+    }
+
+    /// The range bar's box in client pixels.
+    fn brush_box(&self) -> Option<Box2> {
+        self.screen.as_ref()?.brush.map(|p| Box2::of(&p, self.scale, 0))
+    }
+
+    fn brush(&self, now: i64) -> Option<Brush> {
+        self.brush_box().map(|b| Brush::new(b.x0, b.w(), now))
     }
 
     /// Lays the window out and draws it into the kept bitmap.
@@ -451,191 +506,312 @@ impl State {
         let t = Theme::new(self.ui.style, self.dark);
         let now = time::now_ms();
         let entries = self.data.as_ref().map_or(&[][..], |d| &d.entries[..]);
-        let chosen = self.pick.resolve(entries);
         let screen = analysis_layout::layout(
             (f64::from(w) / s).floor() as i32,
             (f64::from(h) / s).floor() as i32,
             &Input {
                 entries,
-                chosen,
+                shown: &self.shown,
                 loading: self.data.is_none(),
                 now,
-                first: self.first,
+                card_first: self.card_first,
             },
         );
+        self.card_first = screen.card_first;
         let c = self.canvas.as_mut()?;
         c.fill(t.shell, 255);
         panel::paint(c, &screen.layout.items, s, 0, &t, self.hover);
         // SAFETY: GDI finishes the text before the chart's pixels are written.
         unsafe { GdiFlush() };
-        if let (Some(plot), Some(ch), Some(f)) = (screen.plot, chosen, self.fonts.as_ref()) {
-            let series = &entries[ch.entry].series[ch.series];
+        if let (Some(plot), Some(brush), Some(f)) = (screen.plot, screen.brush, self.fonts.as_ref()) {
             let pointer = self.pointer.map(|(x, y)| (f64::from(x) + 0.5, f64::from(y) + 0.5));
-            draw_chart(c, &t, f, Box2::of(&plot, s, 0), s, series, ch.span, now, pointer);
+            let band = match self.drag {
+                Some(Drag::Zoom { x0, x1 }) => Some((x0.min(x1), x0.max(x1))),
+                _ => None,
+            };
+            let chart = Chart {
+                t: &t,
+                f,
+                s,
+                entries,
+                shown: &self.shown,
+                now,
+            };
+            chart.draw(c, Box2::of(&plot, s, 0), pointer.filter(|_| self.drag.is_none()), band);
+            chart.brush(c, Box2::of(&brush, s, 0));
         }
         self.screen = Some(screen);
         self.canvas.as_ref()
     }
 }
 
-/// The chart in `b` (client pixels): the grid and labels, the use as a filled step line, resets, now, the forecast,
-/// and what the pointer is over.
-#[allow(clippy::too_many_arguments)]
-fn draw_chart(
-    c: &mut Canvas,
-    t: &Theme,
-    f: &ChartFonts,
-    b: Box2,
+/// What one paint of the chart needs.
+struct Chart<'a> {
+    t: &'a Theme,
+    f: &'a ChartFonts,
     s: f64,
-    series: &Series,
-    span: Span,
+    entries: &'a [Entry],
+    shown: &'a Shown,
     now: i64,
-    pointer: Option<(f64, f64)>,
-) {
-    let frame = Frame::new(span, now);
-    // the dot style's accent is its warning red: the use is drawn in the text colour there
-    let ink = if t.style == PanelStyle::Dots { t.text } else { t.accent };
-    let (x0, y0, w, h) = (b.x0, b.y0, b.w(), b.h());
-    let xt = |tm: i64| frame.x(tm, x0, w);
-    let yv = |v: f64| chart::y(v, y0, h);
-    let hair = s.max(1.0).round();
-    // crisp hairlines sit on pixel centres
-    let snap = |v: f64| v.floor() + 0.5 * hair;
-    let nx = xt(now);
-    let mut labels: Vec<(Box2, String, bool, u32, draw::Rgb)> = Vec::new();
-    // ahead of now: a faint band
-    c.round(Box2 { x0: nx, ..b }, 0.0, t.tint, 0.035);
-    for v in [0.0, 25.0, 50.0, 75.0, 100.0] {
-        let y = snap(yv(v));
-        c.line((x0, y), (b.x1, y), hair, t.rule, 1.0);
-        if v as i64 % 50 == 0 {
+}
+
+impl Chart<'_> {
+    /// The chart in `b` (client pixels): grid and labels, every shown line in its account's colour (5-hour solid,
+    /// longer windows dashed; unseen stretches and other lines while one is pointed at faded), ended windows marked
+    /// hollow, the forecasts ahead of now, "현재", a zoom band while dragging, and what the pointer is on.
+    fn draw(&self, c: &mut Canvas, b: Box2, pointer: Option<(f64, f64)>, band: Option<(f64, f64)>) {
+        let (t, f, s, now) = (self.t, self.f, self.s, self.now);
+        let frame = self.shown.view.frame(now);
+        let off = chart::local_offset_ms(now);
+        let (x0, y0, w, h) = (b.x0, b.y0, b.w(), b.h());
+        let xt = |tm: i64| frame.x(tm, x0, w);
+        let yv = |v: f64| chart::y(v, y0, h);
+        let hair = s.max(1.0).round();
+        let snap = |v: f64| v.floor() + 0.5 * hair;
+        let bg = t.card;
+        let mut labels: Vec<(Box2, String, bool, u32, draw::Rgb)> = Vec::new();
+        let nx = xt(now);
+        // ahead of now: a faint band
+        if nx < b.x1 {
+            c.round(Box2 { x0: nx.max(x0), ..b }, 0.0, t.tint, 0.03);
+        }
+        for v in (0..=100).step_by(20) {
+            let y = snap(yv(f64::from(v)));
+            c.line((x0, y), (b.x1, y), hair, t.rule, 1.0);
             let r = Box2 {
-                x0: x0 - 44.0 * s,
+                x0: x0 - 40.0 * s,
                 x1: x0 - 8.0 * s,
                 y0: y - 8.0 * s,
                 y1: y + 8.0 * s,
             };
-            labels.push((r, format!("{v:.0}%"), false, DT_RIGHT, t.text3));
+            labels.push((r, v.to_string(), false, DT_RIGHT, t.text3));
         }
-    }
-    for (tm, label) in chart::ticks(&frame, span, chart::local_offset_ms(now)) {
-        let x = snap(xt(tm));
-        c.line((x, y0), (x, b.y1), hair, t.rule, 0.6);
-        let r = Box2 {
-            x0: x - 40.0 * s,
-            x1: x + 40.0 * s,
-            y0: b.y1 + 6.0 * s,
-            y1: b.y1 + 24.0 * s,
-        };
-        labels.push((r, label, false, DT_CENTER, t.text3));
-    }
-    let (corners, resets) = chart::steps(&series.points, now);
-    // the area under the line, one pixel column at a time (its middle's value)
-    let (ca, cb) = (x0.floor() as i32, nx.min(b.x1).ceil() as i32);
-    let tops: Vec<f64> = (ca..cb)
-        .map(|x| {
-            let tm = frame.t_at(f64::from(x) + 0.5, x0, w);
-            if tm < frame.t0 || tm > now {
-                return f64::NAN;
+        for tick in chart::ticks(&frame, w, 64.0 * s, off) {
+            let x = snap(xt(tick.t));
+            c.line((x, y0), (x, b.y1), hair, t.rule, 0.55);
+            let under = |dy0: f64, dy1: f64| Box2 {
+                x0: x - 44.0 * s,
+                x1: x + 44.0 * s,
+                y0: b.y1 + dy0 * s,
+                y1: b.y1 + dy1 * s,
+            };
+            labels.push((under(5.0, 20.0), tick.label, false, DT_CENTER, t.text3));
+            if let Some(day) = tick.day {
+                labels.push((under(19.0, 34.0), day, false, DT_CENTER, t.text3));
             }
-            chart::value_at(&corners, tm).map_or(f64::NAN, yv)
-        })
-        .collect();
-    c.fill_under(ca, &tops, b.y1, ink, 0.14);
-    for r in resets.iter().filter(|r| **r > frame.t0 && **r <= now) {
-        let x = snap(xt(*r));
-        c.dashed((x, y0), (x, b.y1), hair, (3.0 * s, 3.0 * s), t.text3);
-    }
-    let thin = chart::thin(&corners, frame.t0, frame.t1, w.ceil().max(1.0) as usize);
-    let line: Vec<(f64, f64)> = thin.iter().map(|(tm, v)| (xt(*tm), yv(*v))).collect();
-    c.polyline(&line, 2.0 * s, ink);
-    // now
-    c.dashed(
-        (snap(nx), y0 - 2.0 * s),
-        (snap(nx), b.y1),
-        hair,
-        (2.0 * s, 3.0 * s),
-        t.text2,
-    );
-    labels.push((
-        Box2 {
-            x0: nx - 30.0 * s,
-            x1: nx + 30.0 * s,
-            y0: y0 - 20.0 * s,
-            y1: y0 - 3.0 * s,
-        },
-        "지금".to_owned(),
-        false,
-        DT_CENTER,
-        t.text2,
-    ));
-    let ahead = series
-        .forecast
-        .as_ref()
-        .and_then(|fc| Ahead::of(&series.points, fc, now));
-    let ahead_colour = ahead.map(|a| {
-        if a.runs_out {
-            t.level(Level::Danger)
-        } else {
-            t.level(level_of(a.to.1))
         }
-    });
-    if let (Some(a), Some(colour)) = (ahead, ahead_colour) {
-        let ((ta, va), (tb, vb)) = a.clipped(frame.t1);
-        let (pa, pb) = ((xt(ta), yv(va)), (xt(tb), yv(vb)));
-        c.dashed(pa, pb, 2.0 * s, (6.0 * s, 4.0 * s), colour);
-        c.disc(pa.0, pa.1, 3.5 * s, ink);
-        if tb == a.to.0 {
-            c.disc(pb.0, pb.1, 3.5 * s, colour);
+        // every shown line, in pixels
+        let cols = w.ceil().max(1.0) as usize;
+        let mut drawn: Vec<Drawn> = Vec::new();
+        let mut ends: Vec<(f64, f64, usize)> = Vec::new();
+        for (ei, e) in self.entries.iter().enumerate() {
+            for (si, se) in e.series.iter().enumerate() {
+                if !self.shown.draws(e, se) {
+                    continue;
+                }
+                let mut lines = Vec::new();
+                let mut kinds = Vec::new();
+                for seg in chart::segments(&se.points, &se.window, now) {
+                    let thin = chart::thin(&seg.pts, frame.t0, frame.t1, cols);
+                    if thin.is_empty() {
+                        continue;
+                    }
+                    if seg.ended
+                        && let Some(&(tm, v, _)) = seg.pts.last()
+                        && tm >= frame.t0
+                        && tm <= frame.t1
+                    {
+                        ends.push((xt(tm), yv(v), drawn.len()));
+                    }
+                    lines.push(thin.iter().map(|(tm, v, _)| (xt(*tm), yv(*v))).collect::<Vec<_>>());
+                    kinds.push(thin.iter().map(|p| p.2).collect::<Vec<_>>());
+                }
+                let ahead = se
+                    .forecast
+                    .as_ref()
+                    .and_then(|fc| Ahead::of(&se.points, fc, now))
+                    .map(|a| {
+                        let (p, q) = a.clipped(frame.t1);
+                        (a, (xt(p.0), yv(p.1)), (xt(q.0), yv(q.1)))
+                    });
+                drawn.push(Drawn {
+                    entry: ei,
+                    series: si,
+                    lines,
+                    kinds,
+                    ahead,
+                });
+            }
         }
-        // where it ends, beside its end (inside the chart)
-        let text = if a.runs_out {
-            format!("{} 바닥", time::local_short(a.to.0 / 1000, now))
-        } else {
-            format!("초기화 {:.0}%", a.to.1)
+        // a piece of line cut to the chart's width (thinning keeps one corner beyond each edge)
+        let xr = b.x1;
+        let clip = |p: (f64, f64), q: (f64, f64)| {
+            if (p.0 < x0 && q.0 < x0) || (p.0 > xr && q.0 > xr) {
+                return None;
+            }
+            let at = |x: f64| {
+                if (q.0 - p.0).abs() > f64::EPSILON {
+                    (x, p.1 + (q.1 - p.1) * (x - p.0) / (q.0 - p.0))
+                } else {
+                    (x, p.1)
+                }
+            };
+            let fit = |r: (f64, f64)| match r.0 {
+                x if x < x0 => at(x0),
+                x if x > xr => at(xr),
+                _ => r,
+            };
+            Some((fit(p), fit(q)))
         };
-        let (tw, th) = c.measure(&text, f.bold.0);
-        let (bw, bh) = (tw + 12.0 * s, th + 6.0 * s);
-        let bx = (pb.0 - bw / 2.0).clamp(nx + 4.0 * s, (b.x1 - bw).max(nx + 4.0 * s));
-        let by = if pb.1 - bh - 8.0 * s >= y0 {
-            pb.1 - bh - 8.0 * s
-        } else {
-            pb.1 + 8.0 * s
-        };
-        let pill = Box2 {
-            x0: bx,
-            y0: by,
-            x1: bx + bw,
-            y1: by + bh,
-        };
-        c.round(pill, bh / 2.0, t.card, 1.0);
-        c.round(pill, bh / 2.0, colour, 0.16);
-        labels.push((pill, text, true, DT_CENTER, colour));
-    }
-    // the pointer: a line across, the value it reads, and when
-    if let Some((px, py)) = pointer.filter(|(x, y)| *x >= x0 && *x <= b.x1 && *y >= y0 && *y <= b.y1) {
-        let tm = frame.t_at(px, x0, w);
-        if let Some((v, guess)) = chart::read_at(&corners, ahead.as_ref(), tm, now) {
+        // what the pointer is on: the nearest line, or a forecast
+        let mut all: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut owner: Vec<(usize, bool)> = Vec::new();
+        for (di, d) in drawn.iter().enumerate() {
+            for l in &d.lines {
+                all.push(l.clone());
+                owner.push((di, false));
+            }
+            if let Some((_, p, q)) = d.ahead
+                && let Some((p, q)) = clip(p, q)
+            {
+                all.push(vec![p, q]);
+                owner.push((di, true));
+            }
+        }
+        let inside = |(px, py): (f64, f64)| px >= x0 && px <= b.x1 && py >= y0 - 6.0 * s && py <= b.y1 + 6.0 * s;
+        let hit = pointer
+            .filter(|p| inside(*p))
+            .and_then(|(px, py)| chart::nearest(&all, px, py, 14.0 * s).map(|(i, y)| (owner[i], px, y)));
+        let focus = hit.map(|((di, _), _, _)| di);
+        let faded = |di: usize| focus.is_some_and(|f| f != di);
+        for (di, d) in drawn.iter().enumerate() {
+            let e = &self.entries[d.entry];
+            let se = &e.series[d.series];
+            let full = t.series(e.colour);
+            let colour = if faded(di) { draw::mix(full, bg, 0.72) } else { full };
+            let dim = draw::mix(colour, bg, 0.6);
+            let dashed = se.window != FIVE_HOUR;
+            let width = if dashed { 1.7 } else { 2.0 } * s;
+            for (line, kind) in d.lines.iter().zip(&d.kinds) {
+                let mut phase = 0.0;
+                for k in 1..line.len() {
+                    let Some((p, q)) = clip(line[k - 1], line[k]) else {
+                        continue;
+                    };
+                    let col = if kind[k] == Edge::Unseen { dim } else { colour };
+                    if dashed {
+                        c.dash(p, q, width, (6.0 * s, 4.0 * s), col, &mut phase);
+                    } else {
+                        c.line(p, q, width, col, 1.0);
+                    }
+                }
+            }
+            if let Some((a, p, q)) = d.ahead
+                && let Some((p, q)) = clip(p, q)
+            {
+                let mut phase = 0.0;
+                c.dash(
+                    p,
+                    q,
+                    1.6 * s,
+                    (4.0 * s, 4.0 * s),
+                    draw::mix(colour, bg, 0.15),
+                    &mut phase,
+                );
+                if a.to.0 <= frame.t1 && a.to.0 >= frame.t0 {
+                    c.disc(q.0, q.1, 4.0 * s, colour);
+                    c.disc(q.0, q.1, 2.2 * s, bg);
+                }
+            }
+        }
+        for (x, y, di) in ends {
+            let e = &self.entries[drawn[di].entry];
+            let full = t.series(e.colour);
+            let colour = if faded(di) { draw::mix(full, bg, 0.72) } else { full };
+            c.disc(x, y, 3.6 * s, colour);
+            c.disc(x, y, 2.0 * s, bg);
+        }
+        // now
+        if nx >= x0 && nx <= b.x1 {
+            let mut phase = 0.0;
+            c.dash(
+                (snap(nx), y0 - 4.0 * s),
+                (snap(nx), b.y1),
+                hair,
+                (2.0 * s, 3.0 * s),
+                t.text3,
+                &mut phase,
+            );
+            labels.push((
+                Box2 {
+                    x0: nx - 30.0 * s,
+                    x1: nx + 30.0 * s,
+                    y0: y0 - 22.0 * s,
+                    y1: y0 - 5.0 * s,
+                },
+                "현재".to_owned(),
+                false,
+                DT_CENTER,
+                t.text2,
+            ));
+        }
+        if let Some((a, z)) = band {
+            let r = Box2 {
+                x0: a.max(x0),
+                x1: z.min(b.x1),
+                ..b
+            };
+            c.round(r, 0.0, t.accent, 0.14);
+        }
+        if let Some(((di, on_ahead), px, py)) = hit {
+            let d = &drawn[di];
+            let e = &self.entries[d.entry];
+            let se = &e.series[d.series];
+            let colour = t.series(e.colour);
             let x = snap(px);
-            c.line((x, y0), (x, b.y1), hair, t.text3, 0.9);
-            let dot = if guess { ahead_colour.unwrap_or(ink) } else { ink };
-            c.disc(px, yv(v), 4.0 * s, t.card);
-            c.disc(px, yv(v), 3.0 * s, dot);
-            let when = time::local_short(tm / 1000, now);
-            let text = if guess {
-                format!("예상 {when} · {v:.0}%")
-            } else {
-                format!("{when} · {v:.0}%")
+            c.line((x, y0), (x, b.y1), hair, t.text3, 0.8);
+            let tm = frame.t_at(px, x0, w);
+            let v = (1.0 - (py - y0) / h) * 100.0;
+            let what = format!("{} / {}", e.title, window_name(&se.window));
+            let text = match d.ahead {
+                Some((a, _, q)) if on_ahead && a.to.0 <= frame.t1 && (px - q.0).abs() <= 10.0 * s => {
+                    let sure = match a.confidence {
+                        Confidence::High => " · 신뢰 높음",
+                        Confidence::Medium => " · 신뢰 보통",
+                        Confidence::Low => " · 신뢰 낮음",
+                        Confidence::None => "",
+                    };
+                    if a.runs_out {
+                        format!("{what} · 100% 소진 예상 {}{sure}", chart::when(a.to.0, off))
+                    } else {
+                        format!(
+                            "{what} · 초기화 때 {:.0}% 예상 {}{sure}",
+                            a.to.1,
+                            chart::when(a.to.0, off)
+                        )
+                    }
+                }
+                _ if on_ahead => format!("{} · {what} · 예상 {v:.0}%", chart::when(tm, off)),
+                _ => {
+                    // on a reading (within 3 pixels) the value is exact; between readings it is the line's
+                    let reach = (3.0 * s / w * (frame.t1 - frame.t0) as f64) as i64;
+                    let k = se.points.partition_point(|p| p.t < tm - reach);
+                    match se.points.get(k).filter(|p| p.t <= tm + reach) {
+                        Some(p) => format!("{} · {what} · {:.1}%", chart::when(p.t, off), p.used),
+                        None => format!("{} · {what} · ≈{v:.0}%", chart::when(tm, off)),
+                    }
+                }
             };
+            c.disc(px, py, 4.5 * s, bg);
+            c.disc(px, py, 3.2 * s, colour);
             let (tw, th) = c.measure(&text, f.bold.0);
-            let (bw, bh) = (tw + 16.0 * s, th + 10.0 * s);
-            // beside the pointer, on the side with room
-            let bx = if px + 12.0 * s + bw <= b.x1 {
-                px + 12.0 * s
+            let (bw, bh) = (tw + 18.0 * s, th + 10.0 * s);
+            let bx = if px + 14.0 * s + bw <= b.x1 {
+                px + 14.0 * s
             } else {
-                px - 12.0 * s - bw
+                (px - 14.0 * s - bw).max(b.x0)
             };
-            let by = (py - bh - 10.0 * s).clamp(y0, b.y1 - bh);
+            let by = (py - bh - 12.0 * s).clamp(y0, (b.y1 - bh).max(y0));
             let tip = Box2 {
                 x0: bx,
                 y0: by,
@@ -644,12 +820,62 @@ fn draw_chart(
             };
             c.round(tip, 6.0 * s, t.card, 1.0);
             c.outline(tip, 6.0 * s, hair, t.border, None);
-            labels.push((tip, text, true, DT_CENTER, t.text));
+            c.round(
+                Box2 {
+                    x0: tip.x0 + 6.0 * s,
+                    x1: tip.x0 + 9.0 * s,
+                    y0: tip.y0 + 6.0 * s,
+                    y1: tip.y1 - 6.0 * s,
+                },
+                1.5 * s,
+                colour,
+                1.0,
+            );
+            labels.push((
+                Box2 {
+                    x0: tip.x0 + 6.0 * s,
+                    ..tip
+                },
+                text,
+                true,
+                DT_CENTER,
+                t.text,
+            ));
+        }
+        for (r, text, bold, align, colour) in labels {
+            let font = if bold { f.bold.0 } else { f.small.0 };
+            c.text(r, &text, font, colour, LINE | align);
         }
     }
-    for (r, text, bold, align, colour) in labels {
-        let font = if bold { f.bold.0 } else { f.small.0 };
-        c.text(r, &text, font, colour, LINE | align);
+
+    /// The range bar: the kept days and the week ahead, "now" on it, and the view as a handle.
+    fn brush(&self, c: &mut Canvas, b: Box2) {
+        let (t, s, now) = (self.t, self.s, self.now);
+        let br = Brush::new(b.x0, b.w(), now);
+        let filled = matches!(t.style, PanelStyle::Slate | PanelStyle::Rings);
+        let rad = if t.style == PanelStyle::Terminal {
+            3.0 * s
+        } else {
+            b.h() / 2.0
+        };
+        if filled {
+            c.round(b, rad, t.seg, 1.0);
+        } else {
+            c.outline(b, rad, s.max(1.0), t.border, None);
+        }
+        let x = br.x(now).floor() + 0.5;
+        c.line((x, b.y0 + 3.0 * s), (x, b.y1 - 3.0 * s), s.max(1.0), t.text3, 1.0);
+        let frame = self.shown.view.frame(now);
+        let (l, r) = br.handle(&frame);
+        let handle = Box2 {
+            x0: l.clamp(b.x0, b.x1 - 6.0 * s),
+            x1: r.clamp(b.x0 + 6.0 * s, b.x1).max(l + 6.0 * s),
+            ..b
+        };
+        c.round(handle, rad, if filled { t.seg_on } else { t.track }, 1.0);
+        c.outline(handle, rad, s.max(1.0), t.border, None);
+        let mid = ((handle.x0 + handle.x1) / 2.0).floor() + 0.5;
+        c.line((mid, b.y0 + 5.0 * s), (mid, b.y1 - 5.0 * s), s.max(1.0), t.text3, 1.0);
     }
 }
 
@@ -658,6 +884,219 @@ fn lparam_xy(lp: LPARAM) -> (i32, i32) {
         (lp & 0xFFFF) as u16 as i16 as i32,
         ((lp >> 16) & 0xFFFF) as u16 as i16 as i32,
     )
+}
+
+fn inside(b: Option<Box2>, x: i32, y: i32) -> bool {
+    let (fx, fy) = (f64::from(x), f64::from(y));
+    b.is_some_and(|b| fx >= b.x0 && fx <= b.x1 && fy >= b.y0 && fy <= b.y1)
+}
+
+/// A press on the chart or the range bar starts a drag (the window holds the mouse until it ends); elsewhere it
+/// remembers what it was on, for the release.
+fn press(hwnd: HWND, x: i32, y: i32) {
+    let capture = with(|s| {
+        let now = time::now_ms();
+        let frame = s.shown.view.frame(now);
+        if inside(s.plot(), x, y) {
+            let fx = f64::from(x);
+            s.drag = Some(Drag::Zoom { x0: fx, x1: fx });
+            return true;
+        }
+        if inside(s.brush_box(), x, y)
+            && let Some(br) = s.brush(now)
+        {
+            let fx = f64::from(x);
+            let mut grab = br.grab(&frame, fx, 6.0 * s.scale);
+            let mut from = frame;
+            if grab == Grab::Track {
+                // the handle jumps under the pointer, then moves with it
+                let mid = from.t0 + (from.t1 - from.t0) / 2;
+                s.shown.view = chart::pan(&from, br.t(fx) - mid);
+                from = s.shown.view.frame(now);
+                grab = Grab::Body;
+            }
+            s.drag = Some(Drag::Brush {
+                grab,
+                x0: fx,
+                frame: from,
+            });
+            return true;
+        }
+        let (lx, ly) = s.to_layout(x, y);
+        s.pressed = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
+        false
+    });
+    if capture == Some(true) {
+        // SAFETY: our own window takes the mouse until the button is released.
+        unsafe { SetCapture(hwnd) };
+        invalidate(hwnd);
+    }
+}
+
+/// The pointer moved: a drag follows it; otherwise what is under it is lit and the chart shows its value.
+fn moved(hwnd: HWND, x: i32, y: i32) {
+    let r = with(|s| {
+        let now = time::now_ms();
+        if let Some(drag) = s.drag {
+            let fx = f64::from(x);
+            match drag {
+                Drag::Zoom { x0, .. } => {
+                    let b = s.plot();
+                    let x1 = b.map_or(fx, |b| fx.clamp(b.x0, b.x1));
+                    s.drag = Some(Drag::Zoom { x0, x1 });
+                }
+                Drag::Brush { grab, x0, frame } => {
+                    if let Some(br) = s.brush(now) {
+                        let dt = br.t(fx) - br.t(x0);
+                        s.shown.view = match grab {
+                            Grab::Left => {
+                                chart::fixed((frame.t0 + dt).min(frame.t1 - chart::MIN_VIEW_MS), frame.t1, now)
+                            }
+                            Grab::Right => {
+                                chart::fixed(frame.t0, (frame.t1 + dt).max(frame.t0 + chart::MIN_VIEW_MS), now)
+                            }
+                            Grab::Body | Grab::Track => chart::pan(&frame, dt),
+                        };
+                    }
+                }
+            }
+            return (true, false);
+        }
+        let (lx, ly) = s.to_layout(x, y);
+        let hover = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
+        let pointer = inside(s.plot(), x, y).then_some((x, y));
+        let changed = hover != s.hover || pointer != s.pointer;
+        s.hover = hover;
+        s.pointer = pointer;
+        let track = !s.tracking;
+        s.tracking = true;
+        (changed, track)
+    });
+    if let Some((changed, track)) = r {
+        if track {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: asks for WM_MOUSELEAVE on our own window.
+            unsafe { TrackMouseEvent(&mut t) };
+        }
+        if changed {
+            invalidate(hwnd);
+        }
+    }
+}
+
+/// The button came up: a zoom drag zooms to the stretch chosen (a short one is a plain click), a bar drag ends, and a
+/// click on a control acts.
+fn release(hwnd: HWND, x: i32, y: i32, keys: usize) {
+    let (release, changed) = with(|s| {
+        let now = time::now_ms();
+        if let Some(drag) = s.drag.take() {
+            if let Drag::Zoom { x0, x1 } = drag
+                && (x1 - x0).abs() >= 12.0 * s.scale
+                && let Some(b) = s.plot()
+            {
+                let frame = s.shown.view.frame(now);
+                let (a, z) = (frame.t_at(x0, b.x0, b.w()), frame.t_at(x1, b.x0, b.w()));
+                s.shown.view = chart::fixed(a, z, now);
+            }
+            return (true, true);
+        }
+        let (lx, ly) = s.to_layout(x, y);
+        let here = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
+        let Some(hit) = s.pressed.take().filter(|p| Some(*p) == here) else {
+            return (false, false);
+        };
+        let n = s.entries().len();
+        match hit {
+            Hit::Card(i) => {
+                let entries = s.data.as_ref().map_or(&[][..], |d| &d.entries[..]);
+                s.shown.toggle(entries, i, keys & MK_CONTROL != 0);
+            }
+            Hit::CardPage(d) => {
+                s.card_first = (s.card_first as i64 + i64::from(d)).clamp(0, n.saturating_sub(1) as i64) as usize;
+            }
+            Hit::Windows(v) => s.shown.windows = v,
+            Hit::Span(span) => {
+                s.preset = span;
+                s.shown.view = View::Span(span);
+            }
+            _ => return (false, false),
+        }
+        (false, true)
+    })
+    .unwrap_or((false, false));
+    if release {
+        // SAFETY: gives the mouse back; WM_CAPTURECHANGED finds the drag already over.
+        unsafe { ReleaseCapture() };
+    }
+    if changed {
+        invalidate(hwnd);
+    }
+}
+
+/// The wheel: over the chart it zooms around the pointer (with Shift it moves along); over the cards it scrolls them.
+fn wheel(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let delta = i32::from(((wp >> 16) & 0xFFFF) as u16 as i16);
+    let (sx, sy) = lparam_xy(lp);
+    let mut p = POINT { x: sx, y: sy };
+    // SAFETY: converts a screen point to our client area.
+    unsafe { ScreenToClient(hwnd, &mut p) };
+    let changed = with(|s| {
+        s.wheel += delta;
+        let notches = s.wheel / 120;
+        s.wheel %= 120;
+        if notches == 0 {
+            return false;
+        }
+        let now = time::now_ms();
+        let frame = s.shown.view.frame(now);
+        if inside(s.plot(), p.x, p.y)
+            && let Some(b) = s.plot()
+        {
+            s.shown.view = if wp & MK_SHIFT != 0 {
+                chart::pan(&frame, -(i64::from(notches)) * (frame.t1 - frame.t0) / 7)
+            } else {
+                let at = frame.t_at(f64::from(p.x), b.x0, b.w());
+                chart::zoom(&frame, at, 0.8f64.powi(notches))
+            };
+            return true;
+        }
+        let cards = s.screen.as_ref().map(|sc| Box2::of(&sc.cards, s.scale, 0));
+        if inside(cards, p.x, p.y) {
+            let n = s.entries().len();
+            let next = (s.card_first as i64 - i64::from(notches)).clamp(0, n.saturating_sub(1) as i64) as usize;
+            let changed = next != s.card_first;
+            s.card_first = next;
+            return changed;
+        }
+        false
+    });
+    if changed == Some(true) {
+        invalidate(hwnd);
+    }
+}
+
+/// A double click on the chart or the range bar goes back to the last span chosen.
+fn double(hwnd: HWND, x: i32, y: i32) {
+    let reset = with(|s| {
+        if inside(s.plot(), x, y) || inside(s.brush_box(), x, y) {
+            s.shown.view = View::Span(s.preset);
+            s.drag = None;
+            true
+        } else {
+            // a quick second click on a control is a click like the first
+            let (lx, ly) = s.to_layout(x, y);
+            s.pressed = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
+            false
+        }
+    });
+    if reset == Some(true) {
+        invalidate(hwnd);
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -769,49 +1208,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // SAFETY: the default handling.
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-        WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT && with(|s| s.hover.is_some()).unwrap_or(false) => {
-            // SAFETY: a system cursor.
-            unsafe { SetCursor(LoadCursorW(null_mut(), IDC_HAND)) };
-            1
+        WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+            let mut p = POINT { x: 0, y: 0 };
+            // SAFETY: plain queries with a valid out-pointer.
+            unsafe {
+                GetCursorPos(&mut p);
+                ScreenToClient(hwnd, &mut p);
+            }
+            let cursor = with(|s| {
+                let now = time::now_ms();
+                if let Some(Drag::Brush { grab, .. }) = s.drag {
+                    return Some(if matches!(grab, Grab::Left | Grab::Right) {
+                        IDC_SIZEWE
+                    } else {
+                        IDC_HAND
+                    });
+                }
+                if inside(s.brush_box(), p.x, p.y)
+                    && let Some(br) = s.brush(now)
+                {
+                    let g = br.grab(&s.shown.view.frame(now), f64::from(p.x), 6.0 * s.scale);
+                    return Some(if matches!(g, Grab::Left | Grab::Right) {
+                        IDC_SIZEWE
+                    } else {
+                        IDC_HAND
+                    });
+                }
+                if inside(s.plot(), p.x, p.y) {
+                    return Some(IDC_CROSS);
+                }
+                s.hover.map(|_| IDC_HAND)
+            })
+            .flatten();
+            match cursor {
+                Some(c) => {
+                    // SAFETY: a system cursor.
+                    unsafe { SetCursor(LoadCursorW(null_mut(), c)) };
+                    1
+                }
+                // SAFETY: the default (arrow) handling.
+                None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
         }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lp);
-            let r = with(|s| {
-                let (lx, ly) = s.to_layout(x, y);
-                let hover = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
-                let over_chart = s.plot().is_some_and(|b| {
-                    let (fx, fy) = (f64::from(x), f64::from(y));
-                    fx >= b.x0 && fx <= b.x1 && fy >= b.y0 && fy <= b.y1
-                });
-                let pointer = over_chart.then_some((x, y));
-                let changed = hover != s.hover || pointer != s.pointer;
-                s.hover = hover;
-                s.pointer = pointer;
-                let track = !s.tracking;
-                s.tracking = true;
-                (changed, track)
-            });
-            if let Some((changed, track)) = r {
-                if track {
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    // SAFETY: asks for WM_MOUSELEAVE on our own window.
-                    unsafe { TrackMouseEvent(&mut t) };
-                }
-                if changed {
-                    invalidate(hwnd);
-                }
-            }
+            moved(hwnd, x, y);
             0
         }
         WM_MOUSELEAVE => {
             let changed = with(|s| {
                 s.tracking = false;
-                s.pressed = None;
+                if s.drag.is_none() {
+                    s.pressed = None;
+                }
                 s.hover.take().is_some() | s.pointer.take().is_some()
             });
             if changed == Some(true) {
@@ -821,62 +1270,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lp);
-            with(|s| {
-                let (lx, ly) = s.to_layout(x, y);
-                s.pressed = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
-            });
+            press(hwnd, x, y);
             0
         }
-        // a click is a press and a release on the same target
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = lparam_xy(lp);
+            double(hwnd, x, y);
+            0
+        }
         WM_LBUTTONUP => {
             let (x, y) = lparam_xy(lp);
-            let changed = with(|s| {
-                let (lx, ly) = s.to_layout(x, y);
-                let here = s.screen.as_ref().and_then(|sc| sc.layout.hit(lx, ly));
-                match (s.pressed.take(), here) {
-                    (Some(a), Some(b)) if a == b => {
-                        let entries = s.data.as_ref().map_or(&[][..], |d| &d.entries[..]);
-                        s.pick.apply(b, entries)
-                    }
-                    _ => false,
-                }
-            });
-            if changed == Some(true) {
+            release(hwnd, x, y, wp);
+            0
+        }
+        // the mouse was taken away mid-drag (another window, Alt+Tab): the drag ends where it was
+        WM_CAPTURECHANGED => {
+            if with(|s| s.drag.take().is_some()) == Some(true) {
                 invalidate(hwnd);
             }
             0
         }
-        // the wheel scrolls the account list when it is longer than the window
         WM_MOUSEWHEEL => {
-            let delta = i32::from(((wp >> 16) & 0xFFFF) as u16 as i16);
-            let changed = with(|s| {
-                // touchpads send small steps: they add up to whole rows
-                s.wheel += delta;
-                let notches = s.wheel / 120;
-                s.wheel %= 120;
-                let (n, rows) = (
-                    s.data.as_ref().map_or(0, |d| d.entries.len()),
-                    s.screen.as_ref().map_or(0, |sc| sc.rows),
-                );
-                let most = n.saturating_sub(rows);
-                let shown = s.first.min(most);
-                let next = (shown as i32 - notches).clamp(0, most as i32) as usize;
-                let changed = next != shown;
-                s.first = next;
-                if changed {
-                    // another row is under the pointer now; the next move finds it
-                    s.hover = None;
-                }
-                changed
-            });
-            if changed == Some(true) {
-                invalidate(hwnd);
-            }
+            wheel(hwnd, wp, lp);
             0
         }
         WM_KEYDOWN if wp == usize::from(VK_ESCAPE) => {
-            // SAFETY: our own window; its WM_NCDESTROY drops the state.
-            unsafe { DestroyWindow(hwnd) };
+            // a drag is cancelled first; then Esc closes the window
+            let dragging = with(|s| s.drag.is_some()) == Some(true);
+            // SAFETY: our own window (capture given back, or the window destroyed; WM_NCDESTROY drops the state).
+            unsafe {
+                if dragging {
+                    ReleaseCapture();
+                } else {
+                    DestroyWindow(hwnd);
+                }
+            }
             0
         }
         WM_CLOSE => {
@@ -903,35 +1331,48 @@ mod tests {
     use headroom::analysis_layout::Series;
     use headroom::chart::Point;
     use headroom::model::Vendor;
-    use headroom::predict::{Confidence, Forecast, Outlook};
+    use headroom::predict::{Forecast, Outlook};
 
     use super::*;
 
     const HOUR: i64 = 3_600_000;
+    const MIN: i64 = 60_000;
+
+    /// Readings every 10 minutes of a 5-hour window that keeps being used: three windows over the last 15 hours,
+    /// the last one still running.
+    fn five_hour(now: i64, pace: f64, quiet: std::ops::Range<i64>) -> Vec<Point> {
+        let mut pts = Vec::new();
+        for w in 0..3 {
+            let reset = now - 10 * HOUR + w * 5 * HOUR + 2 * HOUR;
+            let start = reset - 5 * HOUR;
+            for k in 1..30 {
+                let t = start + k * 10 * MIN;
+                if t > now - 5 * MIN || quiet.contains(&((t - now) / HOUR)) {
+                    continue;
+                }
+                pts.push(Point {
+                    t,
+                    used: (k as f64 * pace).min(97.0),
+                    resets_at: Some(reset / 1000),
+                });
+            }
+        }
+        pts
+    }
 
     fn entries(now: i64) -> Vec<Entry> {
-        // a working day: rises in bursts, resets, rises again
-        let mut pts = Vec::new();
-        let first_reset = (now - 2 * HOUR) / 1000;
-        let next_reset = (now + 3 * HOUR) / 1000;
-        for i in 0..48 {
-            let t = now - 8 * HOUR + i * 10 * 60_000;
-            let (used, reset) = if t < first_reset * 1000 {
-                ((i as f64 * 3.1).min(88.0), first_reset)
-            } else {
-                (4.0 + ((t - first_reset * 1000) / 600_000) as f64 * 4.0, next_reset)
-            };
-            pts.push(Point {
-                t,
-                used,
-                resets_at: Some(reset),
-            });
-        }
         let series = |window: &str, points: Vec<Point>, forecast| Series {
             window: window.into(),
             points,
             forecast,
         };
+        let weekly: Vec<Point> = (0..60)
+            .map(|k| Point {
+                t: now - 20 * HOUR + k * 20 * MIN,
+                used: 30.0 + k as f64 * 0.4,
+                resets_at: Some((now + 3 * 24 * HOUR) / 1000),
+            })
+            .collect();
         vec![
             Entry {
                 vendor: Vendor::Claude,
@@ -939,10 +1380,11 @@ mod tests {
                 group: None,
                 title: "Claude · 개인".into(),
                 active: true,
+                colour: 0,
                 series: vec![
                     series(
                         "five_hour",
-                        pts.clone(),
+                        five_hour(now, 3.4, -9..-7),
                         Some(Forecast {
                             outlook: Outlook::RunsOut { at_ms: now + 2 * HOUR },
                             confidence: Confidence::Medium,
@@ -953,13 +1395,16 @@ mod tests {
                     ),
                     series(
                         "weekly",
-                        pts.iter()
-                            .map(|p| Point {
-                                used: p.used / 3.0,
-                                ..*p
-                            })
-                            .collect(),
-                        None,
+                        weekly.clone(),
+                        Some(Forecast {
+                            outlook: Outlook::ResetsFirst {
+                                projected_at_reset: 71.0,
+                            },
+                            confidence: Confidence::High,
+                            rate_per_hour: Some(0.6),
+                            bins: 30,
+                            span_min: 1200.0,
+                        }),
                     ),
                 ],
             },
@@ -969,13 +1414,69 @@ mod tests {
                 group: None,
                 title: "GPT".into(),
                 active: true,
-                series: vec![series("five_hour", pts[..10].to_vec(), None)],
+                colour: 2,
+                series: vec![
+                    series("five_hour", five_hour(now, 1.6, -100..-100), None),
+                    series(
+                        "weekly",
+                        weekly
+                            .iter()
+                            .map(|p| Point {
+                                used: p.used / 2.0,
+                                ..*p
+                            })
+                            .collect(),
+                        None,
+                    ),
+                ],
+            },
+            Entry {
+                vendor: Vendor::Agy,
+                id: "id:g".into(),
+                group: None,
+                title: "Gemini".into(),
+                active: true,
+                colour: 4,
+                series: vec![series("five_hour", five_hour(now, 0.9, -100..-100), None)],
             },
         ]
     }
 
-    /// Draws the window off screen in every style and mode, with the pointer over the chart. With
-    /// HEADROOM_PREVIEW=<folder> it also writes the pictures there.
+    fn state(style: PanelStyle, dark: bool, scale: f64, w: i32, h: i32, now: i64) -> State {
+        let (ask, _asks) = mpsc::channel();
+        let (_tx, news) = mpsc::channel();
+        State {
+            hwnd: null_mut(),
+            ui: UiConfig {
+                style,
+                ..UiConfig::default()
+            },
+            dark,
+            scale,
+            size: (w, h),
+            data: Some(Data { entries: entries(now) }),
+            shown: Shown::default(),
+            preset: Span::Day,
+            card_first: 0,
+            wheel: 0,
+            drag: None,
+            screen: None,
+            pointer: None,
+            hover: None,
+            pressed: None,
+            tracking: false,
+            minimized: false,
+            behind: false,
+            ask,
+            news,
+            canvas: None,
+            fonts: None,
+            icons: [null_mut(); 2],
+        }
+    }
+
+    /// Draws the window off screen in every style and mode, with the pointer on a line. With HEADROOM_PREVIEW=<folder>
+    /// it also writes the pictures there.
     #[test]
     fn draws_the_window_off_screen() {
         let now = time::now_ms();
@@ -986,40 +1487,20 @@ mod tests {
             PanelStyle::Terminal,
         ] {
             for (mode, dark, scale) in [("dark", true, 1.0), ("light", false, 1.5)] {
-                let (ask, _asks) = mpsc::channel();
-                let (_tx, news) = mpsc::channel();
                 let (w, h) = (px(OPEN_W, scale), px(OPEN_H, scale));
-                let mut st = State {
-                    hwnd: null_mut(),
-                    ui: UiConfig {
-                        style,
-                        ..UiConfig::default()
-                    },
-                    dark,
-                    scale,
-                    size: (w, h),
-                    data: Some(Data { entries: entries(now) }),
-                    pick: Pick::default(),
-                    first: 0,
-                    wheel: 0,
-                    screen: None,
-                    pointer: Some((w * 2 / 3, h * 3 / 4)),
-                    hover: Some(Hit::Span(Span::Week)),
-                    pressed: None,
-                    tracking: false,
-                    minimized: false,
-                    behind: false,
-                    ask,
-                    news,
-                    canvas: None,
-                    fonts: None,
-                    icons: [null_mut(); 2],
-                };
+                let mut st = state(style, dark, scale, w, h, now);
                 let name = format!("analysis-{style:?}-{mode}").to_lowercase();
+                st.draw().expect("a bitmap");
+                let plot = st.plot().expect("a chart");
+                assert!(plot.w() > 580.0 && plot.h() > 200.0, "{name}");
+                // the pointer on the running Claude 5-hour line, at its last reading
+                let f = st.shown.view.frame(now);
+                let last = *st.entries()[0].series[0].points.last().unwrap();
+                let x = f.x(last.t, plot.x0, plot.w());
+                let y = chart::y(last.used, plot.y0, plot.h());
+                st.pointer = Some((x as i32, y as i32));
                 let c = st.draw().expect("a bitmap");
                 assert_eq!((c.w, c.h), (w, h), "{name}");
-                let plot = st.plot().expect("a chart");
-                assert!(plot.w() > 300.0 && plot.h() > 150.0, "{name}");
                 let c = st.canvas.as_mut().unwrap();
                 let p = c.pixels().to_vec();
                 if let Ok(dir) = std::env::var("HEADROOM_PREVIEW") {
@@ -1032,6 +1513,24 @@ mod tests {
                     );
                 }
             }
+        }
+        // the small size, a week, zoomed in, the cards scrolled: still draws
+        let mut st = state(PanelStyle::Slate, true, 1.0, MIN_W, MIN_H, now);
+        st.shown.view = View::Span(Span::Week);
+        st.draw().expect("a bitmap");
+        st.shown.view = chart::fixed(now - 2 * HOUR, now - HOUR, now);
+        st.card_first = 2;
+        st.draw().expect("a bitmap");
+        if let Ok(dir) = std::env::var("HEADROOM_PREVIEW") {
+            let c = st.canvas.as_mut().unwrap();
+            let p = c.pixels().to_vec();
+            panel::tests::write_ppm(
+                &std::path::Path::new(&dir).join("analysis-small.ppm"),
+                MIN_W,
+                MIN_H,
+                &p,
+                [0, 0, 0],
+            );
         }
     }
 

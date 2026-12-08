@@ -88,7 +88,7 @@ fn bin_ms(window: &str) -> i64 {
 }
 
 /// A gap this long between readings means usage happened unseen.
-fn gap_ms(window: &str) -> i64 {
+pub fn gap_ms(window: &str) -> i64 {
     match window {
         FIVE_HOUR => 20 * MIN,
         WEEKLY => 6 * HOUR,

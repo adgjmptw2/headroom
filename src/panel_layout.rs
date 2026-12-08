@@ -61,10 +61,12 @@ pub enum Hit {
     ToggleHidden(usize),
     /// Open the analysis window.
     Analysis,
-    /// Analysis window: the account at this index of its list.
-    Entry(usize),
-    /// Analysis window: the limit window at this index of the chosen account's.
-    Limit(usize),
+    /// Analysis window: the card of the account at this index (shows or hides its lines).
+    Card(usize),
+    /// Analysis window: scroll the cards by one (-1 back, 1 on).
+    CardPage(i8),
+    /// Analysis window: which windows the chart draws.
+    Windows(crate::analysis_layout::Windows),
     /// Analysis window: how far back the chart reaches.
     Span(crate::chart::Span),
     /// Start the tray at log-in.
@@ -79,6 +81,8 @@ pub enum Ink {
     Tertiary,
     Accent,
     Level(Level),
+    /// A chart line's colour (analysis window).
+    Series(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,11 +226,17 @@ pub enum Item {
         text: String,
         hit: Hit,
     },
-    /// A row of a list that can be chosen: a background when chosen or under the pointer.
-    Row {
+    /// A short line in a chart line's style: solid, or dashed for longer windows.
+    Swatch {
         r: Rect,
-        active: bool,
-        hit: Hit,
+        ink: Ink,
+        dashed: bool,
+    },
+    /// A rounded track filled to `used` of 100 in a light tint of `ink` (text goes on top).
+    Meter {
+        r: Rect,
+        used: Option<f64>,
+        ink: Ink,
     },
 }
 
@@ -250,7 +260,8 @@ impl Item {
             | Item::Choice { r, .. }
             | Item::Switch { r, .. }
             | Item::Action { r, .. }
-            | Item::Row { r, .. }
+            | Item::Swatch { r, .. }
+            | Item::Meter { r, .. }
             | Item::Rule { r } => *r,
         }
     }

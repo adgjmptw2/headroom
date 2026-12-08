@@ -624,8 +624,9 @@ fn act(hwnd: HWND, hit: Hit) {
             | Hit::Rename(_)
             | Hit::ToggleHidden(_)
             | Hit::Analysis
-            | Hit::Entry(_)
-            | Hit::Limit(_)
+            | Hit::Card(_)
+            | Hit::CardPage(_)
+            | Hit::Windows(_)
             | Hit::Span(_)
             | Hit::Autostart => {}
         }
@@ -1019,6 +1020,7 @@ fn ink(t: &Theme, i: Ink) -> draw::Rgb {
         Ink::Tertiary => t.text3,
         Ink::Accent => t.accent,
         Ink::Level(l) => t.level(l),
+        Ink::Series(i) => t.series(i),
     }
 }
 
@@ -1179,18 +1181,28 @@ pub(crate) fn paint(c: &mut Canvas, items: &[Item], s: f64, m: i32, t: &Theme, h
                     c.round(bb, rad, t.tint, 0.08);
                 }
             }
-            Item::Row { r, active, hit } => {
+            Item::Swatch { r, ink: i, dashed } => {
                 let bb = b(r);
-                let rad = if st == PanelStyle::Terminal { 3.0 } else { 9.0 } * s;
-                if *active {
-                    // raised like a card where cards are filled, else marked in the accent colour
-                    if filled {
-                        c.round(bb, rad, t.card, 1.0);
-                    } else {
-                        c.round(bb, rad, t.accent, 0.16);
-                    }
-                } else if hover == Some(*hit) {
-                    c.round(bb, rad, t.tint, 0.06);
+                let y = (bb.y0 + bb.y1) / 2.0;
+                let colour = ink(t, *i);
+                let width = bb.h().max(1.5 * s);
+                if *dashed {
+                    c.dashed((bb.x0, y), (bb.x1, y), width, (3.0 * s, 2.0 * s), colour);
+                } else {
+                    c.line((bb.x0, y), (bb.x1, y), width, colour, 1.0);
+                }
+            }
+            Item::Meter { r, used, ink: i } => {
+                let bb = b(r);
+                let rad = if st == PanelStyle::Terminal {
+                    2.0 * s
+                } else {
+                    bb.h() / 2.0
+                };
+                c.round(bb, rad, t.track, 1.0);
+                if let Some(u) = used.filter(|u| *u > 0.0) {
+                    let fw = (bb.w() * u.min(100.0) / 100.0).max(bb.h().min(bb.w()));
+                    c.round(Box2 { x1: bb.x0 + fw, ..bb }, rad, ink(t, *i), 0.38);
                 }
             }
             Item::Text { .. } | Item::Wrapped { .. } => {}

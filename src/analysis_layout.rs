@@ -1,13 +1,15 @@
-//! The analysis window's view: the accounts the panel shows with each window's readings and forecast, the numbers
-//! above the chart, and where everything goes (96-DPI pixels; the window multiplies by its scale). Pure, so it is
-//! tested without a screen.
+//! The analysis window's view: the accounts the panel shows with each window's readings and forecast; a card per
+//! account (its windows now, what is left, where it is headed) that shows or hides its lines; and where everything goes
+//! (96-DPI pixels; the window multiplies by its scale). Pure, so it is tested without a screen.
 
-use crate::chart::{self, Cache, Point, Span};
+use std::collections::BTreeSet;
+
+use crate::chart::{self, Cache, Frame, Point, Span, View};
 use crate::identity::mask_email;
 use crate::line::tool_label;
 use crate::model::{FIVE_HOUR, MONTHLY, Vendor, WEEKLY, window_rank};
 use crate::panel_layout::{Align, Font, Hit, Ink, Item, Layout, Rect, Surface};
-use crate::predict::{self, Confidence, Forecast, Outlook};
+use crate::predict::{Forecast, Outlook};
 use crate::report::AccountView;
 use crate::time;
 use crate::tray_view::{Level, countdown, level_of};
@@ -21,7 +23,7 @@ pub struct Series {
     pub forecast: Option<Forecast>,
 }
 
-/// One line of the account list: an account (one model group of it) and its windows, shortest first.
+/// An account (one model group of it) and its windows, shortest first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub vendor: Vendor,
@@ -30,7 +32,30 @@ pub struct Entry {
     pub title: String,
     /// Its account is the one logged in now.
     pub active: bool,
+    /// Its colour on the chart (an index into the theme's series colours).
+    pub colour: u8,
     pub series: Vec<Series>,
+}
+
+/// What names an entry across new data.
+pub type EntryKey = (Vendor, String, Option<String>);
+
+impl Entry {
+    pub fn key(&self) -> EntryKey {
+        (self.vendor, self.id.clone(), self.group.clone())
+    }
+}
+
+/// The colour slot of an entry: each tool its own hue, a second account of it another shade.
+fn colour_for(vendor: Vendor, group: &str, nth: usize) -> u8 {
+    let pair = |a: u8, b: u8| if nth == 0 { a } else { b };
+    match vendor {
+        Vendor::Claude => pair(0, 1),
+        Vendor::Codex => pair(2, 3),
+        Vendor::Agy if group.is_empty() || group.contains("Gemini") => pair(4, 5),
+        Vendor::Agy => pair(6, 9),
+        Vendor::OpenCode => pair(7, 8),
+    }
 }
 
 /// The accounts the panel shows (hidden ones left out), in its order and with its names, with every kept reading of
@@ -60,12 +85,21 @@ pub fn entries(views: &[AccountView], cache: &Cache, now_ms: i64) -> Vec<Entry> 
             let i = match out[first..].iter().position(|e| e.group == w.group) {
                 Some(i) => first + i,
                 None => {
+                    // the other accounts of the same tool before this one take the first shades
+                    let slot = colour_for(v.vendor, group, 0);
+                    let others: BTreeSet<&str> = out
+                        .iter()
+                        .filter(|e| colour_for(e.vendor, e.group.as_deref().unwrap_or(""), 0) == slot && e.id != v.id)
+                        .map(|e| e.id.as_str())
+                        .collect();
+                    let colour = colour_for(v.vendor, group, others.len());
                     out.push(Entry {
                         vendor: v.vendor,
                         id: v.id.clone(),
                         group: w.group.clone(),
                         title: tool_label(v.vendor, group),
                         active: v.active,
+                        colour,
                         series: Vec::new(),
                     });
                     out.len() - 1
@@ -104,68 +138,6 @@ pub fn entries(views: &[AccountView], cache: &Cache, now_ms: i64) -> Vec<Entry> 
     out
 }
 
-/// What the user picked, by name so it survives new data: an account, one of its windows, how far back.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Pick {
-    pub entry: Option<(Vendor, String, Option<String>)>,
-    pub window: Option<String>,
-    pub span: Option<Span>,
-}
-
-/// A pick found in the list.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Chosen {
-    pub entry: usize,
-    pub series: usize,
-    pub span: Span,
-}
-
-impl Pick {
-    /// The picked account and window; else the first account logged in now (else the first) and its shortest window.
-    /// The span follows the window until one is picked.
-    pub fn resolve(&self, entries: &[Entry]) -> Option<Chosen> {
-        let picked = self.entry.as_ref().and_then(|(v, id, g)| {
-            entries
-                .iter()
-                .position(|e| e.vendor == *v && e.id == *id && e.group == *g)
-        });
-        let e = picked.or_else(|| entries.iter().position(|e| e.active)).unwrap_or(0);
-        let entry = entries.get(e)?;
-        let s = self
-            .window
-            .as_ref()
-            .and_then(|w| entry.series.iter().position(|s| s.window == *w))
-            .unwrap_or(0);
-        let series = entry.series.get(s)?;
-        Some(Chosen {
-            entry: e,
-            series: s,
-            span: self.span.unwrap_or_else(|| Span::for_window(&series.window)),
-        })
-    }
-
-    /// A click on `hit` in the window showing `entries`. Whether the pick changed.
-    pub fn apply(&mut self, hit: Hit, entries: &[Entry]) -> bool {
-        let before = self.clone();
-        match hit {
-            Hit::Entry(i) => {
-                if let Some(e) = entries.get(i) {
-                    self.entry = Some((e.vendor, e.id.clone(), e.group.clone()));
-                }
-            }
-            Hit::Limit(i) => {
-                let now = self.resolve(entries);
-                if let Some(s) = now.and_then(|c| entries[c.entry].series.get(i)) {
-                    self.window = Some(s.window.clone());
-                }
-            }
-            Hit::Span(span) => self.span = Some(span),
-            _ => {}
-        }
-        *self != before
-    }
-}
-
 /// `5시간`, `주간`, `월간`, `24시간`, `90분`.
 pub fn window_name(window: &str) -> String {
     match window {
@@ -181,136 +153,176 @@ pub fn window_name(window: &str) -> String {
 }
 
 /// The use now: 0 once the window reset after the last reading.
-fn used_now(s: &Series, now: i64) -> f64 {
+pub fn used_now(s: &Series, now: i64) -> f64 {
     match s.points.last() {
         Some(p) if p.resets_at.is_none_or(|r| r * 1000 > now) => p.used,
         _ => 0.0,
     }
 }
 
-/// One number above the chart.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Kpi {
-    pub label: &'static str,
-    pub value: String,
-    pub sub: String,
-    pub ink: Ink,
+/// Which windows the chart draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Windows {
+    #[default]
+    All,
+    FiveHour,
+    /// Weekly and longer.
+    Longer,
 }
 
-/// `6.2%` below 10, `14%` above.
-fn pct(v: f64) -> String {
-    if v < 10.0 {
-        format!("{v:.1}%")
-    } else {
-        format!("{v:.0}%")
+impl Windows {
+    pub const ALL: [(Windows, &'static str); 3] = [
+        (Windows::All, "전체"),
+        (Windows::FiveHour, "5시간"),
+        (Windows::Longer, "주간"),
+    ];
+
+    pub fn shows(self, window: &str) -> bool {
+        match self {
+            Windows::All => true,
+            Windows::FiveHour => window == FIVE_HOUR,
+            Windows::Longer => window != FIVE_HOUR,
+        }
     }
 }
 
-/// The use now, its pace, where it is headed, and when it resets.
-pub fn kpis(s: &Series, now: i64) -> [Kpi; 4] {
-    let last = s.points.last();
-    let passed = last.is_some_and(|p| p.resets_at.is_some_and(|r| r * 1000 <= now));
-    let used = used_now(s, now);
-    // a forecast made before the window reset is about the old window
-    let f = s.forecast.as_ref().filter(|_| !passed);
-    let look_h = (predict::lookback_ms(&s.window) + 30 * 60_000) / 3_600_000;
-    let (ahead, ahead_ink) = match f.map(|f| &f.outlook) {
-        Some(Outlook::RunsOut { at_ms }) => (
-            format!("{} 바닥", time::local_short(at_ms / 1000, now)),
-            Ink::Level(Level::Danger),
-        ),
-        Some(Outlook::ResetsFirst { projected_at_reset: v }) | Some(Outlook::Steady { at_reset: v }) => {
-            (format!("초기화 때 {v:.0}%"), Ink::Level(level_of(*v)))
-        }
-        Some(Outlook::Exhausted) => ("다 씀".to_owned(), Ink::Level(Level::Danger)),
-        Some(Outlook::ResetPassed) => ("초기화됨".to_owned(), Ink::Primary),
-        Some(Outlook::Stale) => ("최근 기록 없음".to_owned(), Ink::Tertiary),
-        Some(Outlook::Unknown) => ("기록 부족".to_owned(), Ink::Tertiary),
-        None if passed => ("초기화됨".to_owned(), Ink::Primary),
-        None => ("기록 부족".to_owned(), Ink::Tertiary),
-    };
-    let sure = match f.map(|f| f.confidence) {
-        Some(Confidence::High) => "신뢰 높음",
-        Some(Confidence::Medium) => "신뢰 보통",
-        Some(Confidence::Low) => "신뢰 낮음",
-        Some(Confidence::None) | None => "",
-    };
-    let (reset, left) = match last.and_then(|p| p.resets_at) {
-        Some(r) if r * 1000 > now => (time::local_short(r, now), format!("{} 남음", countdown(r, now))),
-        Some(r) => (time::local_short(r, now), "지남".to_owned()),
-        None => ("알 수 없음".to_owned(), String::new()),
-    };
-    [
-        Kpi {
-            label: "지금",
-            value: format!("{used:.0}%"),
-            sub: match last {
-                _ if passed => "초기화됨".to_owned(),
-                Some(p) => time::ago((now - p.t) / 1000),
-                None => String::new(),
-            },
-            ink: Ink::Level(level_of(used)),
-        },
-        Kpi {
-            label: "속도",
-            value: f
-                .and_then(|f| f.rate_per_hour)
-                .map_or_else(|| "알 수 없음".to_owned(), |r| format!("시간당 {}", pct(r))),
-            sub: format!("최근 {look_h}시간"),
-            ink: Ink::Primary,
-        },
-        Kpi {
-            label: "예상",
-            value: ahead,
-            sub: sure.to_owned(),
-            ink: ahead_ink,
-        },
-        Kpi {
-            label: "초기화",
-            value: reset,
-            sub: left,
-            ink: Ink::Primary,
-        },
-    ]
+/// What the chart shows: the accounts whose lines are hidden, the windows, and the time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    pub hidden: BTreeSet<EntryKey>,
+    pub windows: Windows,
+    pub view: View,
 }
 
-/// The list line under an account's name: `5시간 43% · 주간 12%`.
-fn summary(e: &Entry, now: i64) -> String {
-    e.series
+impl Default for Shown {
+    fn default() -> Shown {
+        Shown {
+            hidden: BTreeSet::new(),
+            windows: Windows::All,
+            view: View::Span(Span::Day),
+        }
+    }
+}
+
+impl Shown {
+    pub fn visible(&self, e: &Entry) -> bool {
+        !self.hidden.contains(&e.key())
+    }
+
+    /// A line the chart draws.
+    pub fn draws(&self, e: &Entry, s: &Series) -> bool {
+        self.visible(e) && self.windows.shows(&s.window)
+    }
+
+    /// A click on card `i`: shows or hides its lines. `solo` (Ctrl+click): only its lines, or every line again when
+    /// only its are shown.
+    pub fn toggle(&mut self, entries: &[Entry], i: usize, solo: bool) {
+        let Some(e) = entries.get(i) else {
+            return;
+        };
+        let key = e.key();
+        if solo {
+            let alone = entries.iter().all(|x| (x.key() == key) == self.visible(x));
+            self.hidden = if alone {
+                BTreeSet::new()
+            } else {
+                entries.iter().map(Entry::key).filter(|k| *k != key).collect()
+            };
+        } else if !self.hidden.remove(&key) {
+            self.hidden.insert(key);
+        }
+    }
+}
+
+/// The line under a card's name: when a window runs out, else what it will be at the reset when that is high, else
+/// when the first window resets, else how old the reading is.
+pub fn outlook(e: &Entry, now: i64) -> (String, Ink) {
+    let live = |s: &&Series| {
+        s.points
+            .last()
+            .is_some_and(|p| p.resets_at.is_some_and(|r| r * 1000 > now))
+    };
+    let runs_out = e
+        .series
         .iter()
-        .take(2)
-        .map(|s| format!("{} {:.0}%", window_name(&s.window), used_now(s, now)))
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .filter(live)
+        .filter_map(|s| match s.forecast.as_ref()?.outlook {
+            Outlook::RunsOut { at_ms } => Some(at_ms),
+            _ => None,
+        })
+        .min();
+    if let Some(at) = runs_out {
+        return (
+            format!("{} 바닥 예상", time::local_short(at / 1000, now)),
+            Ink::Level(Level::Danger),
+        );
+    }
+    let high = e
+        .series
+        .iter()
+        .filter(live)
+        .filter_map(|s| match s.forecast.as_ref()?.outlook {
+            Outlook::ResetsFirst { projected_at_reset: v } | Outlook::Steady { at_reset: v } => Some(v),
+            _ => None,
+        })
+        .fold(f64::NAN, f64::max);
+    if high >= 60.0 {
+        return (format!("초기화 때 {high:.0}% 예상"), Ink::Level(level_of(high)));
+    }
+    if let Some(r) = e.series.iter().filter(live).find_map(|s| s.points.last()?.resets_at) {
+        return (format!("{} 뒤 초기화", countdown(r, now)), Ink::Tertiary);
+    }
+    let newest = e.series.iter().filter_map(|s| s.points.last()).map(|p| p.t).max();
+    (
+        newest.map_or_else(String::new, |t| time::ago((now - t) / 1000)),
+        Ink::Tertiary,
+    )
+}
+
+/// How many readings the lines drawn have in the frame.
+pub fn readings_in(entries: &[Entry], shown: &Shown, f: &Frame) -> usize {
+    entries
+        .iter()
+        .flat_map(|e| e.series.iter().filter(move |s| shown.draws(e, s)))
+        .map(|s| {
+            let a = s.points.partition_point(|p| p.t < f.t0);
+            let b = s.points.partition_point(|p| p.t <= f.t1);
+            b.saturating_sub(a)
+        })
+        .sum()
 }
 
 pub struct Input<'a> {
     pub entries: &'a [Entry],
-    pub chosen: Option<Chosen>,
+    pub shown: &'a Shown,
     /// Nothing read yet.
     pub loading: bool,
     pub now: i64,
-    /// The first account the list shows (scrolled down).
-    pub first: usize,
+    /// The first card in the strip (scrolled along).
+    pub card_first: usize,
 }
 
-/// The window's controls and text, and the box the chart is drawn in (its labels go around it).
+/// The window's controls and text, and the boxes the window draws itself: the chart and the range bar.
 pub struct Screen {
     pub layout: Layout,
     pub plot: Option<Rect>,
-    /// How many accounts the list has room for.
-    pub rows: usize,
-    /// The list's right edge (the wheel scrolls the list left of it).
-    pub side: i32,
+    pub brush: Option<Rect>,
+    /// The card strip, and how far along it is scrolled.
+    pub cards: Rect,
+    pub card_first: usize,
 }
 
 /// The smallest window content, 96-DPI pixels.
 pub const MIN_W: i32 = 680;
 pub const MIN_H: i32 = 440;
 /// The content a window opens with.
-pub const OPEN_W: i32 = 820;
-pub const OPEN_H: i32 = 540;
-const ROW: i32 = 46;
+pub const OPEN_W: i32 = 960;
+pub const OPEN_H: i32 = 600;
+const CARD_MIN_W: i32 = 176;
+const PAD: i32 = 12;
+// Segoe MDL2 Assets
+const GLYPH_LEFT: char = '\u{E76B}';
+const GLYPH_RIGHT: char = '\u{E76C}';
 
 fn text(r: Rect, text: &str, ink: Ink, font: Font, align: Align) -> Item {
     Item::Text {
@@ -330,66 +342,140 @@ fn choice(l: &mut Layout, r: Rect, options: Vec<(String, Hit)>, selected: usize)
     l.items.push(Item::Choice { r, options, selected });
 }
 
-/// Everything in a window `w`×`h` (96-DPI pixels): the account list on the left; the chosen account's name, its
-/// windows, how far back, four numbers and the chart on the right.
+/// One card: name and colour, its first two windows as meters with what is left, and (when tall) where it is headed.
+fn card(l: &mut Layout, r: Rect, e: &Entry, i: usize, visible: bool, tall: bool, now: i64) {
+    l.items.push(Item::Panel {
+        r,
+        surface: Surface::Card,
+    });
+    l.hits.push((r, Hit::Card(i)));
+    let ink = if visible { Ink::Primary } else { Ink::Tertiary };
+    l.items.push(Item::Logo {
+        r: Rect::new(r.x + 10, r.y + 9, 16, 16),
+        vendor: e.vendor,
+        mono: !visible,
+    });
+    l.items.push(text(
+        Rect::new(r.x + 32, r.y + 8, r.w - 58, 18),
+        &e.title,
+        ink,
+        Font::Heading,
+        Align::Left,
+    ));
+    if visible {
+        l.items.push(text(
+            Rect::new(r.right() - 24, r.y + 8, 14, 18),
+            "✓",
+            Ink::Series(e.colour),
+            Font::Heading,
+            Align::Center,
+        ));
+    }
+    for (k, s) in e.series.iter().take(2).enumerate() {
+        let y = r.y + 30 + k as i32 * 18;
+        let line_ink = if visible { Ink::Series(e.colour) } else { Ink::Tertiary };
+        l.items.push(Item::Swatch {
+            r: Rect::new(r.x + 10, y + 7, 14, 2),
+            ink: line_ink,
+            dashed: s.window != FIVE_HOUR,
+        });
+        l.items.push(text(
+            Rect::new(r.x + 28, y, 36, 16),
+            &window_name(&s.window),
+            Ink::Tertiary,
+            Font::Small,
+            Align::Left,
+        ));
+        let used = used_now(s, now);
+        let meter = Rect::new(r.x + 66, y, r.w - 76, 16);
+        l.items.push(Item::Meter {
+            r: meter,
+            used: Some(used),
+            ink: line_ink,
+        });
+        l.items.push(text(
+            Rect::new(meter.x + 6, y, meter.w - 10, 16),
+            &format!("{used:.0}% · 잔여 {:.0}%", (100.0 - used).max(0.0)),
+            ink,
+            Font::Small,
+            Align::Left,
+        ));
+    }
+    if tall {
+        let (line, out_ink) = outlook(e, now);
+        l.items.push(text(
+            Rect::new(r.x + 10, r.y + 67, r.w - 20, 14),
+            &line,
+            if visible { out_ink } else { Ink::Tertiary },
+            Font::Small,
+            Align::Left,
+        ));
+    }
+}
+
+/// Everything in a window `w`×`h` (96-DPI pixels): a strip of cards, the chart, and under it which windows, how far
+/// back, the range bar, and the dates shown with how many readings.
 pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
     let (w, h) = (w.max(MIN_W), h.max(MIN_H));
     let mut l = Layout::new(w, h);
-    let side = if w >= 800 { 210 } else { 176 };
-    // full rows while they fit, else one line each; more than that scroll
-    let n = input.entries.len() as i32;
-    let room = h - 20;
-    let full = n * (ROW + 4) <= room;
-    let (rh, gap) = if full { (ROW, 4) } else { (32, 2) };
-    let rows = ((room + gap) / (rh + gap)).max(1) as usize;
-    let first = input.first.min(input.entries.len().saturating_sub(rows));
-    let mut y = 12;
-    for (i, e) in input.entries.iter().enumerate().skip(first).take(rows) {
-        let r = Rect::new(8, y, side - 8, rh);
-        let active = input.chosen.is_some_and(|c| c.entry == i);
-        l.items.push(Item::Row {
-            r,
-            active,
-            hit: Hit::Entry(i),
-        });
-        l.hits.push((r, Hit::Entry(i)));
-        l.items.push(Item::Logo {
-            r: Rect::new(18, y + (rh - 18) / 2, 18, 18),
-            vendor: e.vendor,
-            mono: false,
-        });
-        let font = if active { Font::Heading } else { Font::Body };
-        let title_y = if full { y + 6 } else { y + (rh - 18) / 2 };
-        l.items.push(text(
-            Rect::new(44, title_y, side - 50, 18),
-            &e.title,
-            Ink::Primary,
-            font,
-            Align::Left,
-        ));
-        if full {
-            l.items.push(text(
-                Rect::new(44, y + 25, side - 50, 15),
-                &summary(e, input.now),
-                Ink::Tertiary,
-                Font::Small,
-                Align::Left,
+    let tall = h >= 520;
+    let card_h = if tall { 88 } else { 70 };
+    let strip = Rect::new(PAD, 10, w - 2 * PAD, card_h);
+    let n = input.entries.len();
+    let gap = 8;
+    let fits = |avail: i32| ((avail + gap) / (CARD_MIN_W + gap)).max(1) as usize;
+    let mut first = 0;
+    if n > 0 {
+        let (area, count) = if n <= fits(strip.w) {
+            (strip, n)
+        } else {
+            // more cards than fit: arrows at both ends, the strip scrolls
+            let arrow = 24;
+            l.items.push(Item::Button {
+                r: Rect::new(strip.x, strip.y + (card_h - 28) / 2, arrow, 28),
+                glyph: GLYPH_LEFT,
+                on: false,
+                hit: Hit::CardPage(-1),
+            });
+            l.hits
+                .push((Rect::new(strip.x, strip.y, arrow, card_h), Hit::CardPage(-1)));
+            l.items.push(Item::Button {
+                r: Rect::new(strip.right() - arrow, strip.y + (card_h - 28) / 2, arrow, 28),
+                glyph: GLYPH_RIGHT,
+                on: false,
+                hit: Hit::CardPage(1),
+            });
+            l.hits.push((
+                Rect::new(strip.right() - arrow, strip.y, arrow, card_h),
+                Hit::CardPage(1),
             ));
+            let inner = Rect::new(strip.x + arrow + 4, strip.y, strip.w - 2 * (arrow + 4), card_h);
+            (inner, fits(inner.w))
+        };
+        first = input.card_first.min(n - count);
+        let cw = ((area.w - gap * (count as i32 - 1)) / count as i32).min(260);
+        for (k, (i, e)) in input.entries.iter().enumerate().skip(first).take(count).enumerate() {
+            let r = Rect::new(area.x + k as i32 * (cw + gap), area.y, cw, card_h);
+            card(&mut l, r, e, i, input.shown.visible(e), tall, input.now);
         }
-        y += rh + gap;
     }
-    let (x0, x1) = (side + 12, w - 16);
-    let chosen = input
-        .chosen
-        .filter(|c| input.entries.get(c.entry).is_some_and(|e| c.series < e.series.len()));
-    let Some(c) = chosen else {
+    // from the bottom: the dates line, then the controls row
+    let foot = Rect::new(PAD, h - 8 - 16, w - 2 * PAD, 16);
+    let row = Rect::new(PAD, foot.y - 6 - 26, w - 2 * PAD, 26);
+    let top = strip.bottom() + 10;
+    let card = Rect::new(PAD, top, w - 2 * PAD, row.y - 8 - top);
+    l.items.push(Item::Panel {
+        r: card,
+        surface: Surface::Card,
+    });
+    if n == 0 {
         let msg = if input.loading {
             "불러오는 중…"
         } else {
             "아직 기록 없음"
         };
         l.items.push(text(
-            Rect::new(x0, h / 2 - 10, x1 - x0, 20),
+            Rect::new(card.x, card.y + card.h / 2 - 10, card.w, 20),
             msg,
             Ink::Tertiary,
             Font::Body,
@@ -398,62 +484,64 @@ pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
         return Screen {
             layout: l,
             plot: None,
-            rows,
-            side,
+            brush: None,
+            cards: strip,
+            card_first: first,
         };
-    };
-    let e = &input.entries[c.entry];
-    let s = &e.series[c.series];
-    let sw = 168;
+    }
     l.items.push(text(
-        Rect::new(x0, 14, x1 - x0 - sw - 12, 28),
-        &e.title,
-        Ink::Primary,
-        Font::Title,
+        Rect::new(card.x + 12, card.y + 6, 120, 14),
+        "사용률 %",
+        Ink::Tertiary,
+        Font::Small,
         Align::Left,
     ));
+    let plot = Rect::new(card.x + 44, card.y + 28, card.w - 44 - 18, card.h - 28 - 38);
+    let windows = Windows::ALL
+        .iter()
+        .map(|(v, name)| ((*name).to_owned(), Hit::Windows(*v)))
+        .collect();
+    let at = Windows::ALL
+        .iter()
+        .position(|(v, _)| *v == input.shown.windows)
+        .unwrap_or(0);
+    choice(&mut l, Rect::new(row.x, row.y, 156, row.h), windows, at);
     let spans = Span::ALL
         .iter()
         .map(|s| (s.label().to_owned(), Hit::Span(*s)))
         .collect();
-    let at = Span::ALL.iter().position(|s| *s == c.span).unwrap_or(0);
-    choice(&mut l, Rect::new(x1 - sw, 14, sw, 28), spans, at);
-    let windows: Vec<(String, Hit)> = e
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (window_name(&s.window), Hit::Limit(i)))
-        .collect();
-    let ww = (64 * windows.len() as i32).min(x1 - x0);
-    choice(&mut l, Rect::new(x0, 50, ww, 28), windows, c.series);
-    let (ky, kh, gap) = (90, 62, 8);
-    let kw = (x1 - x0 - 3 * gap) / 4;
-    for (i, k) in kpis(s, input.now).iter().enumerate() {
-        let r = Rect::new(x0 + i as i32 * (kw + gap), ky, kw, kh);
-        l.items.push(Item::Panel {
-            r,
-            surface: Surface::Card,
-        });
-        let inner = |dy: i32, hh: i32| Rect::new(r.x + 12, r.y + dy, r.w - 20, hh);
-        l.items
-            .push(text(inner(7, 15), k.label, Ink::Tertiary, Font::Small, Align::Left));
-        let font = if i == 0 { Font::Hero } else { Font::Heading };
-        l.items.push(text(inner(22, 22), &k.value, k.ink, font, Align::Left));
-        l.items
-            .push(text(inner(43, 15), &k.sub, Ink::Tertiary, Font::Small, Align::Left));
-    }
-    let card = Rect::new(x0, ky + kh + gap, x1 - x0, h - 12 - (ky + kh + gap));
-    l.items.push(Item::Panel {
-        r: card,
-        surface: Surface::Card,
-    });
-    // room for the % labels on the left, "지금" above and the times below
-    let plot = Rect::new(card.x + 44, card.y + 22, card.w - 44 - 16, card.h - 22 - 30);
+    let picked = input
+        .shown
+        .view
+        .span()
+        .and_then(|s| Span::ALL.iter().position(|x| *x == s))
+        .unwrap_or(usize::MAX);
+    choice(&mut l, Rect::new(row.x + 166, row.y, 144, row.h), spans, picked);
+    let bx = row.x + 166 + 144 + 14;
+    let brush = Rect::new(bx, row.y + 3, row.right() - bx, row.h - 6);
+    let f = input.shown.view.frame(input.now);
+    let off = chart::local_offset_ms(input.now);
+    l.items.push(text(
+        Rect::new(foot.x, foot.y, foot.w - 140, foot.h),
+        &format!("{} – {}", chart::when(f.t0, off), chart::when(f.t1, off)),
+        Ink::Tertiary,
+        Font::Small,
+        Align::Left,
+    ));
+    let count = readings_in(input.entries, input.shown, &f);
+    l.items.push(text(
+        Rect::new(foot.right() - 140, foot.y, 140, foot.h),
+        &format!("기록 {count}건"),
+        Ink::Tertiary,
+        Font::Small,
+        Align::Right,
+    ));
     Screen {
         layout: l,
         plot: Some(plot),
-        rows,
-        side,
+        brush: Some(brush),
+        cards: strip,
+        card_first: first,
     }
 }
 
@@ -461,6 +549,7 @@ pub fn layout(w: i32, h: i32, input: &Input) -> Screen {
 mod tests {
     use super::*;
     use crate::model::Sample;
+    use crate::predict::Confidence;
     use crate::report::WindowView;
 
     const T: i64 = 1_796_600_000_000;
@@ -555,46 +644,43 @@ mod tests {
     }
 
     #[test]
-    fn accounts_stay_apart_hidden_ones_are_left_out_and_names_follow_the_panel() {
+    fn accounts_stay_apart_with_their_own_colours_and_hidden_ones_are_left_out() {
         let e = sample_entries();
         let titles: Vec<&str> = e.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(
             titles,
             ["Claude · 개인", "Claude · 회사", "GPT", "Gemini Pro", "Gemini Flash"]
         );
-        // shortest window first, each with its own readings and a forecast
+        let colours: Vec<u8> = e.iter().map(|e| e.colour).collect();
+        assert_eq!(
+            colours,
+            [0, 1, 2, 4, 4],
+            "a second Claude account gets the second Claude colour"
+        );
         assert_eq!(e[2].series[0].window, "five_hour");
         assert_eq!(e[2].series[0].points[0].used, 20.0);
         assert!(e[0].series.iter().all(|s| s.forecast.is_some()));
-        assert_eq!(e[0].series.len(), 2);
     }
 
     #[test]
-    fn a_pick_survives_new_data_and_defaults_to_the_account_in_use() {
-        let mut e = sample_entries();
-        e[0].active = false;
-        let mut pick = Pick::default();
-        let c = pick.resolve(&e).unwrap();
-        assert_eq!((c.entry, c.series, c.span), (1, 0, Span::Day), "first account in use");
-        assert!(pick.apply(Hit::Entry(2), &e));
-        assert!(pick.apply(Hit::Limit(1), &e));
-        let c = pick.resolve(&e).unwrap();
-        assert_eq!(
-            (c.entry, c.series, c.span),
-            (2, 1, Span::Week),
-            "weekly opens on a week"
-        );
-        assert!(pick.apply(Hit::Span(Span::Month), &e));
-        // the list changed order: still the same account and window
-        e.swap(0, 2);
-        let c = pick.resolve(&e).unwrap();
-        assert_eq!((e[c.entry].title.as_str(), c.series, c.span), ("GPT", 1, Span::Month));
-        assert!(!pick.apply(Hit::Span(Span::Month), &e), "same again: no change");
+    fn cards_toggle_their_lines_and_ctrl_shows_one_alone_then_all_again() {
+        let e = sample_entries();
+        let mut s = Shown::default();
+        s.toggle(&e, 1, false);
+        assert!(!s.visible(&e[1]) && s.visible(&e[0]));
+        s.toggle(&e, 1, false);
+        assert!(s.visible(&e[1]));
+        s.toggle(&e, 2, true);
+        assert!(e.iter().enumerate().all(|(i, x)| s.visible(x) == (i == 2)), "only GPT");
+        s.toggle(&e, 2, true);
+        assert!(e.iter().all(|x| s.visible(x)), "everything again");
+        s.windows = Windows::FiveHour;
+        assert!(s.draws(&e[0], &e[0].series[0]) && !s.draws(&e[0], &e[0].series[1]));
     }
 
     #[test]
-    fn numbers_say_where_it_is_headed() {
-        let s = |outlook, confidence| Series {
+    fn the_card_line_says_where_it_is_headed() {
+        let s = |outlook| Series {
             window: "five_hour".into(),
             points: vec![Point {
                 t: T - 2 * MIN,
@@ -603,40 +689,186 @@ mod tests {
             }],
             forecast: Some(Forecast {
                 outlook,
-                confidence,
-                rate_per_hour: Some(4.26),
+                confidence: Confidence::Medium,
+                rate_per_hour: Some(4.0),
                 bins: 9,
                 span_min: 55.0,
             }),
         };
-        let k = kpis(&s(Outlook::RunsOut { at_ms: T + 3_600_000 }, Confidence::Medium), T);
-        assert_eq!(k[0].value, "62%");
-        assert_eq!(k[0].sub, "2분 전");
-        assert_eq!(k[1].value, "시간당 4.3%");
-        assert_eq!(k[1].sub, "최근 1시간");
-        assert!(k[2].value.ends_with("바닥"), "{}", k[2].value);
-        assert_eq!((k[2].sub.as_str(), k[2].ink), ("신뢰 보통", Ink::Level(Level::Danger)));
-        assert_eq!(k[3].sub, "2h 0m 남음");
-        let k = kpis(
-            &s(
-                Outlook::ResetsFirst {
-                    projected_at_reset: 71.4,
-                },
-                Confidence::High,
-            ),
+        let e = |outlook| Entry {
+            vendor: Vendor::Claude,
+            id: "id:a".into(),
+            group: None,
+            title: "Claude".into(),
+            active: true,
+            colour: 0,
+            series: vec![s(outlook)],
+        };
+        let (line, ink) = outlook(&e(Outlook::RunsOut { at_ms: T + 3_600_000 }), T);
+        assert!(line.ends_with("바닥 예상"), "{line}");
+        assert_eq!(ink, Ink::Level(Level::Danger));
+        let (line, _) = outlook(
+            &e(Outlook::ResetsFirst {
+                projected_at_reset: 71.4,
+            }),
             T,
         );
-        assert_eq!(k[2].value, "초기화 때 71%");
-        // after the reset: nothing used in the new window yet
-        let k = kpis(&s(Outlook::ResetPassed, Confidence::None), T + 3 * 3_600_000);
-        assert_eq!((k[0].value.as_str(), k[0].sub.as_str()), ("0%", "초기화됨"));
-        assert_eq!(k[3].sub, "지남");
+        assert_eq!(line, "초기화 때 71% 예상");
+        let (line, _) = outlook(
+            &e(Outlook::ResetsFirst {
+                projected_at_reset: 20.0,
+            }),
+            T,
+        );
+        assert_eq!(line, "2h 0m 뒤 초기화");
+        // after the reset: nothing to say about the old window but its age
+        let (line, _) = outlook(&e(Outlook::ResetPassed), T + 3 * 3_600_000);
+        assert_eq!(line, "3시간 전");
         assert_eq!(window_name("1440m"), "24시간");
-        assert_eq!(window_name("90m"), "90분");
     }
 
-    /// A month of readings (about 1,700 a day, as now) read and turned into the window's lists. Timing only means
-    /// something in a release build: `cargo test --release --lib -- --ignored a_month --nocapture`.
+    fn many(n: usize) -> Vec<Entry> {
+        let one = sample_entries().remove(2);
+        (0..n)
+            .map(|i| Entry {
+                id: format!("c{i}"),
+                ..one.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn everything_fits_from_the_smallest_size_up_with_one_to_ten_accounts() {
+        for n in [1, 5, 10] {
+            let e = many(n);
+            let shown = Shown::default();
+            for (w, h) in [(MIN_W, MIN_H), (OPEN_W, OPEN_H), (1400, 900)] {
+                for first in [0, 3, 99] {
+                    let s = layout(
+                        w,
+                        h,
+                        &Input {
+                            entries: &e,
+                            shown: &shown,
+                            loading: false,
+                            now: T,
+                            card_first: first,
+                        },
+                    );
+                    for item in &s.layout.items {
+                        let r = item.rect();
+                        assert!(
+                            r.x >= 0 && r.y >= 0 && r.right() <= w && r.bottom() <= h,
+                            "{n} {w}x{h}: {item:?}"
+                        );
+                    }
+                    let plot = s.plot.unwrap();
+                    assert!(plot.w >= 580 && plot.h >= 200, "{n} {w}x{h}: {plot:?}");
+                    let brush = s.brush.unwrap();
+                    assert!(brush.w >= 250 && brush.y > plot.bottom());
+                    // the cards do not overlap each other, the arrows or the chart
+                    let cards: Vec<Rect> = s
+                        .layout
+                        .hits
+                        .iter()
+                        .filter(|(_, h)| matches!(h, Hit::Card(_) | Hit::CardPage(_)))
+                        .map(|(r, _)| *r)
+                        .collect();
+                    for (a, ra) in cards.iter().enumerate() {
+                        assert!(ra.bottom() < plot.y);
+                        for rb in &cards[a + 1..] {
+                            assert!(ra.right() <= rb.x || rb.right() <= ra.x, "{n} {w}x{h}");
+                        }
+                    }
+                    assert!(s.card_first < n);
+                }
+            }
+        }
+        // every card can be reached by scrolling
+        let e = many(10);
+        let shown = Shown::default();
+        let mut seen = BTreeSet::new();
+        for first in 0..10 {
+            let s = layout(
+                MIN_W,
+                MIN_H,
+                &Input {
+                    entries: &e,
+                    shown: &shown,
+                    loading: false,
+                    now: T,
+                    card_first: first,
+                },
+            );
+            for (_, h) in &s.layout.hits {
+                if let Hit::Card(i) = h {
+                    seen.insert(*i);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 10);
+    }
+
+    #[test]
+    fn the_dates_and_the_number_of_readings_follow_the_view() {
+        let e = sample_entries();
+        let mut shown = Shown::default();
+        let f = shown.view.frame(T);
+        let all = readings_in(&e, &shown, &f);
+        assert_eq!(
+            all,
+            12 * 7,
+            "every reading of the lines drawn (the hidden account is not in the list)"
+        );
+        shown.toggle(&e, 0, false);
+        assert_eq!(readings_in(&e, &shown, &f), 12 * 5);
+        let empty = layout(
+            OPEN_W,
+            OPEN_H,
+            &Input {
+                entries: &[],
+                shown: &shown,
+                loading: true,
+                now: T,
+                card_first: 0,
+            },
+        );
+        assert!(empty.plot.is_none());
+        assert!(
+            empty
+                .layout
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Text { text, .. } if text == "불러오는 중…"))
+        );
+    }
+
+    #[test]
+    fn raw_addresses_never_show() {
+        let views = [
+            view(Vendor::Codex, "c:\\a", "a", &[("five_hour", None)], false),
+            view(
+                Vendor::Codex,
+                "c:\\me@example.com",
+                "me@example.com",
+                &[("five_hour", None)],
+                false,
+            ),
+        ];
+        let c = cache(&[
+            (Vendor::Codex, "c:\\a", None, "five_hour", 10.0),
+            (Vendor::Codex, "c:\\me@example.com", None, "five_hour", 10.0),
+        ]);
+        let e = entries(&views, &c, T);
+        assert!(
+            e.iter().all(|e| !e.title.contains("me@example.com")),
+            "{:?}",
+            e[1].title
+        );
+    }
+
+    /// A month of readings (about 1,700 a day, as now) read, turned into the window's lists and drawn as lines. Timing
+    /// only means something in a release build: `cargo test --release --lib -- --ignored a_month --nocapture`.
     #[test]
     #[ignore]
     fn a_month_of_readings_loads_quickly() {
@@ -691,152 +923,29 @@ mod tests {
         let read = t.elapsed();
         let e = entries(&views, &cache, now);
         let all = t.elapsed();
-        let points: usize = cache.series.values().map(Vec::len).sum();
-        println!(
-            "{lines} lines: read {:.1} ms, lists {:.1} ms, {points} points ≈ {:.2} MB",
-            read.as_secs_f64() * 1000.0,
-            (all - read).as_secs_f64() * 1000.0,
-            (points * size_of::<Point>()) as f64 / 1_048_576.0
-        );
-        assert!(!e.is_empty());
-        // then a minute later only the newest day is read again
-        let t = std::time::Instant::now();
-        cache.read_new(&store).unwrap();
-        println!("refresh {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
-    }
-
-    #[test]
-    fn a_long_list_shrinks_then_scrolls_and_every_account_can_be_reached() {
-        let one = sample_entries().remove(2);
-        let many: Vec<Entry> = (0..20)
-            .map(|i| Entry {
-                id: format!("c{i}"),
-                ..one.clone()
-            })
-            .collect();
-        let at = |first| {
-            layout(
-                MIN_W,
-                MIN_H,
-                &Input {
-                    entries: &many,
-                    chosen: Pick::default().resolve(&many),
-                    loading: false,
-                    now: T,
-                    first,
-                },
-            )
-        };
-        let top = at(0);
-        assert!(top.rows >= 12, "{}", top.rows);
-        let mut reached: Vec<usize> = Vec::new();
-        for first in 0..many.len() {
-            let s = at(first);
-            for (r, h) in &s.layout.hits {
-                if let Hit::Entry(i) = h {
-                    assert!(r.bottom() <= MIN_H, "row {i} below the window");
-                    reached.push(*i);
+        // every series over the month as lines thinned to 900 columns: what one paint does
+        let t2 = std::time::Instant::now();
+        let f = View::Span(Span::Month).frame(now);
+        let mut corners = 0;
+        for x in &e {
+            for s in &x.series {
+                for seg in chart::segments(&s.points, &s.window, now) {
+                    corners += chart::thin(&seg.pts, f.t0, f.t1, 900).len();
                 }
             }
         }
-        reached.sort_unstable();
-        reached.dedup();
-        assert_eq!(reached.len(), many.len());
-    }
-
-    #[test]
-    fn readings_of_an_ended_window_and_raw_addresses_are_left_out() {
-        let views = [
-            view(Vendor::Codex, "c:\\a", "a", &[("five_hour", None)], false),
-            view(
-                Vendor::Codex,
-                "c:\\me@example.com",
-                "me@example.com",
-                &[("five_hour", None)],
-                false,
-            ),
-        ];
-        let mut c = cache(&[
-            (Vendor::Codex, "c:\\a", None, "five_hour", 10.0),
-            (Vendor::Codex, "c:\\me@example.com", None, "five_hour", 10.0),
-        ]);
-        // an idle session reports the old window after it reset
-        c.add(&Sample {
-            t: T,
-            vendor: Vendor::Codex,
-            account: "c:\\a".into(),
-            window: "five_hour".into(),
-            group: None,
-            used_percent: 80.0,
-            resets_at: Some(T / 1000 - 60),
-            source: "rollout".into(),
-        });
-        let e = entries(&views, &c, T);
-        assert!(e[0].series[0].points.iter().all(|p| p.used != 80.0));
-        assert!(
-            e.iter().all(|e| !e.title.contains("me@example.com")),
-            "{:?}",
-            e[1].title
+        let paint = t2.elapsed();
+        let points: usize = cache.series.values().map(Vec::len).sum();
+        println!(
+            "{lines} lines: read {:.1} ms, lists {:.1} ms, lines {:.1} ms ({corners} corners), {points} points ≈ {:.2} MB",
+            read.as_secs_f64() * 1000.0,
+            (all - read).as_secs_f64() * 1000.0,
+            paint.as_secs_f64() * 1000.0,
+            (points * size_of::<Point>()) as f64 / 1_048_576.0
         );
-    }
-
-    #[test]
-    fn everything_fits_at_the_smallest_and_the_opening_size() {
-        let e = sample_entries();
-        for (w, h) in [(MIN_W, MIN_H), (OPEN_W, OPEN_H), (1400, 900)] {
-            let chosen = Pick::default().resolve(&e);
-            let s = layout(
-                w,
-                h,
-                &Input {
-                    entries: &e,
-                    chosen,
-                    loading: false,
-                    now: T,
-                    first: 0,
-                },
-            );
-            for item in &s.layout.items {
-                let r = item.rect();
-                assert!(
-                    r.x >= 0 && r.y >= 0 && r.right() <= w && r.bottom() <= h,
-                    "{w}x{h}: {item:?}"
-                );
-            }
-            let plot = s.plot.unwrap();
-            assert!(plot.w >= 300 && plot.h >= 140, "{w}x{h}: {plot:?}");
-            // every account, every window of the chosen one and every span can be clicked
-            for i in 0..e.len() {
-                assert!(s.layout.hits.iter().any(|(_, h)| *h == Hit::Entry(i)));
-            }
-            assert!(s.layout.hits.iter().any(|(_, h)| *h == Hit::Limit(1)));
-            assert!(s.layout.hits.iter().any(|(_, h)| *h == Hit::Span(Span::Month)));
-            // hit boxes do not overlap the chart
-            assert!(
-                s.layout
-                    .hits
-                    .iter()
-                    .all(|(r, _)| r.bottom() <= plot.y || r.right() <= plot.x)
-            );
-        }
-        let empty = layout(
-            OPEN_W,
-            OPEN_H,
-            &Input {
-                entries: &[],
-                chosen: None,
-                loading: true,
-                now: T,
-                first: 0,
-            },
-        );
-        assert!(empty.plot.is_none());
-        assert!(
-            empty
-                .layout
-                .items
-                .iter()
-                .any(|i| matches!(i, Item::Text { text, .. } if text == "불러오는 중…"))
-        );
+        assert!(!e.is_empty());
+        let t = std::time::Instant::now();
+        cache.read_new(&store).unwrap();
+        println!("refresh {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
     }
 }
