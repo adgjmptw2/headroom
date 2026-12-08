@@ -204,6 +204,18 @@ impl Store {
         })
     }
 
+    /// Adds one line to `decisions.jsonl` (what `route`, `next` and `verify` decided, for tuning the rules later).
+    pub fn log_decision(&self, entry: &serde_json::Value) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let mut line = serde_json::to_string(entry).map_err(io::Error::other)?;
+        line.push('\n');
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("decisions.jsonl"))?
+            .write_all(line.as_bytes())
+    }
+
     /// Every stored reading at or after `since_ms`, oldest first. Day files are append-only, so no lock is needed;
     /// a half-written last line (another process is appending) is skipped.
     pub fn read_samples(&self, since_ms: i64) -> io::Result<Vec<Sample>> {

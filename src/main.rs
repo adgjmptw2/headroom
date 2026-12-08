@@ -15,7 +15,7 @@ use headroom::predict::{self, Confidence, Outlook};
 use headroom::report::{self, AccountView};
 use headroom::setup::{self, Action};
 use headroom::store::Store;
-use headroom::{identity, line, paths, proc, time};
+use headroom::{identity, jev, line, paths, proc, router, time};
 
 #[derive(Parser)]
 #[command(
@@ -59,6 +59,72 @@ enum Cmd {
     Config,
     /// Start the notification-area icon (headroom-tray.exe next to this program)
     Tray,
+    /// How a task goes (jev.py's rules) and whether the tool for it has room; exit code 3: use the other company's tool
+    Route {
+        /// The task in a sentence or two
+        #[arg(long)]
+        task: String,
+        /// Files it will change (a guess)
+        #[arg(long, default_value_t = 0)]
+        files: u32,
+        /// Lines it will change (a guess)
+        #[arg(long, default_value_t = 0)]
+        lines: u32,
+        /// The tool to check (default: the reviewer the rules pick — codex for astra, agy for carbon)
+        #[arg(long, value_parser = ["claude", "codex", "agy", "opencode"])]
+        tool: Option<String>,
+        /// An account of that tool, by name or id (default: the one logged in now)
+        #[arg(long)]
+        account: Option<String>,
+        /// Weekly use (%) from which the tool is left alone
+        #[arg(long, default_value_t = 70.0)]
+        max_weekly: f64,
+        /// 5-hour use (%) from which the tool is left alone
+        #[arg(long, default_value_t = 85.0)]
+        max_five_hour: f64,
+        /// Only what is stored; read nothing new
+        #[arg(long)]
+        offline: bool,
+        /// Ask Jev too (key from OPENCODE_API_KEY only); its sure answers count
+        #[arg(long)]
+        use_jev: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// After a review: fix again, ask the person, or done (safety rules first; max 2 fix rounds)
+    Next {
+        /// Fix rounds already done (0 after the first review)
+        #[arg(long)]
+        round: u32,
+        #[arg(long, default_value = "none", value_parser = ["pass", "fail", "none"])]
+        tests: String,
+        #[arg(long, default_value_t = 0)]
+        confirmed_high: u32,
+        #[arg(long, default_value_t = 0)]
+        confirmed: u32,
+        #[arg(long, default_value_t = 0)]
+        unsure_high: u32,
+        /// 1 when the same finding came back
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+        repeat: u8,
+        /// Let Jev decide the grey zone (key from OPENCODE_API_KEY only)
+        #[arg(long)]
+        use_jev: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Runs `rv check` (review-verifier) without a window and exits with its code (0 clean, 2 findings, 1 incomplete)
+    Verify {
+        /// rv's command (default: rv on PATH)
+        #[arg(long)]
+        rv: Option<PathBuf>,
+        /// Give up after this many minutes
+        #[arg(long, default_value_t = 40)]
+        timeout_min: u64,
+        /// What goes to `rv check`, after `--`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Start the icon when you log in to Windows: `on`, `off`, or nothing to see which
     Autostart {
         #[arg(value_parser = ["on", "off"])]
@@ -124,33 +190,88 @@ fn autostart(state: Option<&str>) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.cmd {
-        Cmd::Statusline => {
-            statusline();
-            Ok(())
-        }
-        Cmd::Status { json, offline, refresh } => status(json, offline, refresh),
-        Cmd::Scan { force_agy, json } => scan(force_agy, json),
-        Cmd::Setup {
-            what:
-                SetupCmd::Claude {
-                    dir,
-                    account,
-                    apply,
-                    undo,
-                },
-        } => setup_claude(dir, account, apply, undo),
-        Cmd::Config => show_config(),
-        Cmd::Tray => start_tray(),
-        Cmd::Autostart { state } => autostart(state.as_deref()),
-        Cmd::Stats {
-            accuracy: _,
-            days,
+    let done = |r: Result<(), String>| r.map(|()| ExitCode::SUCCESS);
+    let result: Result<ExitCode, String> = match cli.cmd {
+        Cmd::Route {
+            task,
+            files,
+            lines,
+            tool,
+            account,
+            max_weekly,
+            max_five_hour,
+            offline,
+            use_jev,
             json,
-        } => stats(days, json),
+        } => route(
+            &task,
+            files,
+            lines,
+            tool.as_deref(),
+            account.as_deref(),
+            router::Limits {
+                weekly: max_weekly,
+                five_hour: max_five_hour,
+            },
+            offline,
+            use_jev,
+            json,
+        ),
+        Cmd::Next {
+            round,
+            tests,
+            confirmed_high,
+            confirmed,
+            unsure_high,
+            repeat,
+            use_jev,
+            json,
+        } => next(
+            router::Findings {
+                round,
+                tests: match tests.as_str() {
+                    "pass" => router::Tests::Pass,
+                    "fail" => router::Tests::Fail,
+                    _ => router::Tests::None,
+                },
+                confirmed_high,
+                confirmed,
+                unsure_high,
+                repeat: repeat == 1,
+            },
+            use_jev,
+            json,
+        ),
+        Cmd::Verify { rv, timeout_min, args } => verify(rv, timeout_min, args),
+        other => done(match other {
+            Cmd::Statusline => {
+                statusline();
+                Ok(())
+            }
+            Cmd::Status { json, offline, refresh } => status(json, offline, refresh),
+            Cmd::Scan { force_agy, json } => scan(force_agy, json),
+            Cmd::Setup {
+                what:
+                    SetupCmd::Claude {
+                        dir,
+                        account,
+                        apply,
+                        undo,
+                    },
+            } => setup_claude(dir, account, apply, undo),
+            Cmd::Config => show_config(),
+            Cmd::Tray => start_tray(),
+            Cmd::Autostart { state } => autostart(state.as_deref()),
+            Cmd::Stats {
+                accuracy: _,
+                days,
+                json,
+            } => stats(days, json),
+            Cmd::Route { .. } | Cmd::Next { .. } | Cmd::Verify { .. } => unreachable!("handled above"),
+        }),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("headroom: {e}");
             ExitCode::FAILURE
@@ -160,6 +281,218 @@ fn main() -> ExitCode {
 
 fn store() -> Store {
     Store::new(paths::data_dir())
+}
+
+fn vendor_of(name: &str) -> Option<Vendor> {
+    match name {
+        "claude" => Some(Vendor::Claude),
+        "codex" => Some(Vendor::Codex),
+        "agy" => Some(Vendor::Agy),
+        "opencode" => Some(Vendor::OpenCode),
+        _ => None,
+    }
+}
+
+/// `route`: the rules' plan (Jev's sure answers when asked), then the room of the tool for it.
+#[allow(clippy::too_many_arguments)]
+fn route(
+    task: &str,
+    files: u32,
+    lines: u32,
+    tool: Option<&str>,
+    account: Option<&str>,
+    limits: router::Limits,
+    offline: bool,
+    use_jev: bool,
+    as_json: bool,
+) -> Result<ExitCode, String> {
+    let rules = router::plan(task, files, lines);
+    let (plan, source, why) = if use_jev {
+        let state = format!("Task: {task}\nFiles to change (estimate): {files}\nLines to change (estimate): {lines}");
+        match jev::ask(&state, &jev::start_questions()) {
+            Ok(data) => {
+                let (p, picked) = router::adopt(rules, &jev::start_answers(&data));
+                let src = if picked.is_empty() { "rules" } else { "jev" };
+                (
+                    p,
+                    src,
+                    format!(
+                        "jev 채택: {}",
+                        if picked.is_empty() {
+                            "없음(확신 낮음)".to_owned()
+                        } else {
+                            picked.join(", ")
+                        }
+                    ),
+                )
+            }
+            Err(e) => (rules, "rules", e),
+        }
+    } else {
+        (rules, "rules", String::new())
+    };
+    let cfg = Config::load()?;
+    let store = store();
+    if !offline {
+        // the readings as fresh as `status` makes them; a failed read leaves the stored ones
+        let _ = collectors::collect(&cfg, &store, AgyMode::Auto);
+    }
+    let now = time::now_ms();
+    let (latest, state) = {
+        let l = store.lock().map_err(|e| e.to_string())?;
+        (l.latest.clone(), l.state.clone())
+    };
+    let views = report::build(&cfg, &latest, &state, &std::collections::BTreeMap::new(), now);
+    let vendor = tool.and_then(vendor_of).unwrap_or(plan.review.tool());
+    let r = router::route(&views, vendor, account, limits);
+    let out = json!({
+        "source": source,
+        "answers": plan,
+        "tool": r.tool,
+        "alternative": r.alternative,
+        "handoff": r.handoff,
+        "why": why,
+    });
+    let chars: String = task.chars().take(300).collect();
+    let _ = store.log_decision(&json!({
+        "t": time::iso_ms(now), "kind": "route", "task": chars, "files": files, "lines": lines,
+        "source": source, "answers": plan, "tool": r.tool, "alternative": r.alternative, "handoff": r.handoff,
+    }));
+    if as_json {
+        println!("{out}");
+    } else {
+        let depth = |d: router::Depth| if d == router::Depth::Xhigh { "xhigh" } else { "high" };
+        let review = match plan.review {
+            router::Review::Carbon => "carbon",
+            router::Review::Astra => "astra",
+            router::Review::AstraNeon => "astra+neon",
+        };
+        println!(
+            "기획 {} · 깊이 {}/{} · 검수 {review}{}",
+            if plan.need_plan { "필요" } else { "없이" },
+            depth(plan.plan_depth),
+            depth(plan.code_depth),
+            if source == "jev" { " (Jev)" } else { "" }
+        );
+        let show = |room: &router::Room| {
+            let mut cells = Vec::new();
+            for (label, v) in [("5시간", room.five_hour), ("주간", room.weekly), ("월간", room.monthly)] {
+                if let Some(v) = v {
+                    cells.push(format!("{label} {v:.0}%"));
+                }
+            }
+            format!(
+                "{} · {} — {}",
+                line::tool_label(room.vendor, ""),
+                room.name,
+                cells.join(" · ")
+            )
+        };
+        match (&r.tool, &r.alternative) {
+            (None, _) => println!("{}: 계정 없음 (확인 안 함)", line::tool_label(vendor, "")),
+            (Some(t), _) if !r.handoff => println!("{} → 그대로", show(t)),
+            (Some(t), Some(alt)) => {
+                println!("{} → 넘음: {}", show(t), t.why.join(", "));
+                println!("대신: {}", show(alt));
+            }
+            (Some(t), None) => {
+                println!("{} → 넘음: {}", show(t), t.why.join(", "));
+                println!("대신 쓸 다른 회사 도구도 여유 없음");
+            }
+        }
+    }
+    Ok(if r.handoff {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// `next`: the safety rules; Jev only in the grey zone, when asked.
+fn next(f: router::Findings, use_jev: bool, as_json: bool) -> Result<ExitCode, String> {
+    let (mut step, mut why) = router::next(&f);
+    let mut source = "rules";
+    if use_jev && router::grey(&f, step, &why) {
+        let tests = match f.tests {
+            router::Tests::Pass => "pass",
+            router::Tests::Fail => "fail",
+            router::Tests::None => "none",
+        };
+        let state = format!(
+            "Fix rounds done: {}. Tests: {tests}. Confirmed findings left: {} (all medium/low). Unconfirmed high findings: 0.",
+            f.round, f.confirmed
+        );
+        if let Ok(data) = jev::ask(&state, &jev::next_question())
+            && let Some((v, p)) = jev::next_answer(&data)
+            && p >= router::THRESHOLD
+        {
+            let picked = match v.as_str() {
+                "fix" => Some(router::Step::Fix),
+                "ask" => Some(router::Step::Ask),
+                _ => None,
+            };
+            if let Some(s) = picked {
+                step = s;
+                source = "jev";
+                why = format!("jev next={v}({p:.2})");
+            }
+        }
+    }
+    let _ = store().log_decision(&json!({
+        "t": time::iso_ms(time::now_ms()), "kind": "next", "round": f.round, "confirmed_high": f.confirmed_high,
+        "confirmed": f.confirmed, "unsure_high": f.unsure_high, "repeat": f.repeat,
+        "source": source, "decision": step, "why": why,
+    }));
+    if as_json {
+        println!(
+            "{}",
+            json!({ "source": source, "answers": { "next": step }, "why": why })
+        );
+    } else {
+        let s = match step {
+            router::Step::Fix => "fix",
+            router::Step::Ask => "ask",
+            router::Step::Done => "done",
+        };
+        println!("{s} — {why}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `rv` on PATH (`rv.cmd` after `npm link`).
+fn find_rv() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|d| {
+        ["rv.cmd", "rv.exe", "rv.bat"]
+            .iter()
+            .map(|n| d.join(n))
+            .find(|p| p.is_file())
+    })
+}
+
+/// `verify`: `rv check` hidden, its output passed through, its exit code returned, the run logged.
+fn verify(rv: Option<PathBuf>, timeout_min: u64, args: Vec<String>) -> Result<ExitCode, String> {
+    use std::io::Write as _;
+    let exe = rv
+        .or_else(find_rv)
+        .ok_or("rv를 찾지 못함: --rv <rv.cmd 경로>를 주세요")?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("check");
+    if !args.iter().any(|a| a == "--json" || a == "--md") {
+        cmd.arg("--json");
+    }
+    cmd.args(&args);
+    let started = std::time::Instant::now();
+    let (code, out, err) = proc::run_hidden_both(&mut cmd, Duration::from_secs(timeout_min.max(1) * 60))?;
+    let _ = std::io::stdout().write_all(&out);
+    let _ = std::io::stderr().write_all(&err);
+    // no code (ended from outside): incomplete
+    let code = code.unwrap_or(1).clamp(0, 255);
+    let _ = store().log_decision(&json!({
+        "t": time::iso_ms(time::now_ms()), "kind": "verify", "args": args, "code": code,
+        "secs": started.elapsed().as_secs(),
+    }));
+    Ok(ExitCode::from(code as u8))
 }
 
 /// How often the status line starts a background `scan` so the other tools' numbers stay fresh.

@@ -62,6 +62,55 @@ pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
     }
 }
 
+/// Exit code, what was printed, the errors.
+pub type Both = (Option<i32>, Vec<u8>, Vec<u8>);
+
+/// Runs `cmd` hidden and stops it and everything it started after `timeout`, keeping both what it printed and its
+/// errors (each read on its own thread, so a full pipe never blocks the other). Exit code, output, errors.
+pub fn run_hidden_both(cmd: &mut Command, timeout: Duration) -> Result<Both, String> {
+    hide(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let job = job::Job::for_child(&child);
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p).take(8 << 20).read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let stop = |child: &mut Child| {
+        if let Some(j) = &job {
+            j.terminate();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        format!("no answer within {} s", timeout.as_secs())
+    };
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            return Err(stop(&mut child));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let stdout = out.recv_timeout(left()).map_err(|_| stop(&mut child))?;
+    let stderr = err.recv_timeout(left()).map_err(|_| stop(&mut child))?;
+    Ok((status.code(), stdout, stderr))
+}
+
 /// Runs `cmd` hidden, feeds `stdin`, and stops it and everything it started after `timeout`.
 pub fn run_hidden(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output, String> {
     hide(cmd)
