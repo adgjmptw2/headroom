@@ -1,0 +1,3 @@
+# Release programs carry the C runtime inside (no Visual C++ redistributable needed on the user's PC).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
