@@ -216,7 +216,7 @@ pub fn segments(points: &[Point], window: &str, now: i64) -> Vec<Segment> {
         match start {
             Some(s) if s < p.t && prev.is_none_or(|q| s >= q.t) => {
                 pts.push((s, 0.0, Edge::Seen));
-                pts.push((p.t, p.used, edge(s, p.t, false)));
+                pts.push((p.t, p.used, edge(s, p.t, p.used == 0.0)));
             }
             _ => pts.push((p.t, p.used, Edge::Seen)),
         }
@@ -239,7 +239,7 @@ pub fn segments(points: &[Point], window: &str, now: i64) -> Vec<Segment> {
 /// column of `cols` (first, lowest, highest, last), so a month draws as fast as a day without losing a jump. A dropped
 /// corner's `Unseen` edge carries to the next one kept.
 pub fn thin(line: &[(i64, f64, Edge)], t0: i64, t1: i64, cols: usize) -> Vec<(i64, f64, Edge)> {
-    if line.is_empty() || t1 <= t0 || cols == 0 {
+    if line.is_empty() || t1 <= t0 || cols == 0 || line[line.len() - 1].0 < t0 || line[0].0 > t1 {
         return Vec::new();
     }
     let a = line.partition_point(|c| c.0 < t0).saturating_sub(1);
@@ -492,12 +492,14 @@ impl Ahead {
         (t >= a.0 && t <= b.0).then(|| a.1 + (b.1 - a.1) * (t - a.0) as f64 / (b.0 - a.0).max(1) as f64)
     }
 
-    /// The part inside the frame: cut at its right edge.
-    pub fn clipped(&self, t1: i64) -> ((i64, f64), (i64, f64)) {
-        if self.to.0 <= t1 {
-            (self.from, self.to)
+    /// The part before `t1` (the frame's right edge); `None` when it starts after it.
+    pub fn clipped(&self, t1: i64) -> Option<((i64, f64), (i64, f64))> {
+        if t1 <= self.from.0 {
+            None
+        } else if self.to.0 <= t1 {
+            Some((self.from, self.to))
         } else {
-            (self.from, (t1, self.at(t1).unwrap_or(self.to.1)))
+            Some((self.from, (t1, self.at(t1).unwrap_or(self.to.1))))
         }
     }
 }
@@ -653,8 +655,13 @@ mod tests {
             ((now, 50.0), (now + 2 * HOUR, 100.0), true)
         );
         assert_eq!(out.at(now + HOUR), Some(75.0));
-        let cut = out.clipped(now + HOUR);
+        let cut = out.clipped(now + HOUR).unwrap();
         assert_eq!(cut.1, (now + HOUR, 75.0));
+        assert_eq!(
+            out.clipped(now - MIN),
+            None,
+            "a view that ends before now shows no forecast"
+        );
         let first = Ahead::of(
             &pts,
             &f(Outlook::ResetsFirst {

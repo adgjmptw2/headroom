@@ -340,6 +340,10 @@ impl Panel {
                 return false;
             }
             s.groups = view.panel.clone();
+            // rows may have moved: a press from before would land on another one
+            if s.accounts != view.accounts || s.folders != view.folders {
+                s.pressed = None;
+            }
             s.accounts = view.accounts.clone();
             s.folders = view.folders.clone();
             s.made_at = view.made_at.clone();
@@ -574,6 +578,7 @@ fn folder_action(hwnd: HWND, hit: Hit) {
                 return;
             };
             let Some(cmd) = config::login_command(f.vendor, &f.dir) else {
+                notify(hwnd, "폴더 이름에 % $ ` \" 가 있어 명령을 만들 수 없음");
                 return;
             };
             let after = if f.vendor == headroom::model::Vendor::Claude {
@@ -604,17 +609,17 @@ fn folder_action(hwnd: HWND, hit: Hit) {
 /// Connects a Claude folder's status line to Headroom, or takes it back, after asking; what happened.
 fn connect_statusline(hwnd: HWND, f: &FolderRow) -> String {
     use headroom::setup::{self, Action, Statusline};
-    // the status line runs `headroom.exe` (next to this program), never the tray
-    let Some(exe) = std::env::current_exe()
+    let undo = f.statusline == Some(Statusline::Ours);
+    // the status line runs `headroom.exe` (next to this program), never the tray; taking it back needs none
+    let exe = std::env::current_exe()
         .ok()
         .map(|e| e.with_file_name("headroom.exe"))
-        .filter(|e| e.is_file())
-    else {
+        .unwrap_or_default();
+    if !undo && !exe.is_file() {
         return "headroom.exe를 찾지 못함".to_owned();
-    };
+    }
     let store = headroom::store::Store::new(headroom::paths::data_dir());
     let settings = f.dir.join("settings.json");
-    let undo = f.statusline == Some(Statusline::Ours);
     let ask = if undo {
         format!("{}의 상태줄을 Headroom 연결 전으로 되돌립니다.", settings.display())
     } else {

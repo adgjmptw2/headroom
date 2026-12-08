@@ -219,7 +219,20 @@ pub fn add_folder(path: &Path, vendor: Vendor, name: &str, dir: &Path) -> Result
 /// What starts a tool on the login in `dir`, for the user to paste into a terminal (cmd or PowerShell): Claude Code
 /// (then `/login` in it) or `codex login`. Never run here.
 pub fn login_command(vendor: Vendor, dir: &Path) -> Option<String> {
-    let d = dir.display();
+    let raw = dir.display().to_string();
+    // characters one of the two shells would expand (cmd `%`, PowerShell `$` and `` ` ``) or that end the quote: no
+    // command is safe to give
+    if raw.contains(['%', '$', '`', '"']) {
+        return None;
+    }
+    // cmd's own operators, made plain with `^` (PowerShell passes `^` through inside double quotes)
+    let mut d = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^') {
+            d.push('^');
+        }
+        d.push(c);
+    }
     match vendor {
         Vendor::Claude => Some(format!("cmd /c \"set CLAUDE_CONFIG_DIR={d}&& claude\"")),
         Vendor::Codex => Some(format!("cmd /c \"set CODEX_HOME={d}&& codex login\"")),
@@ -531,6 +544,12 @@ mod tests {
                 .unwrap()
                 .ends_with("codex login\"")
         );
+        assert_eq!(
+            login_command(Vendor::Claude, Path::new("D:\\R&D (2)")).unwrap(),
+            "cmd /c \"set CLAUDE_CONFIG_DIR=D:\\R^&D ^(2^)&& claude\""
+        );
+        assert_eq!(login_command(Vendor::Claude, Path::new("D:\\100%")), None);
+        assert_eq!(login_command(Vendor::Claude, Path::new("D:\\$work")), None);
         assert!(short_path(Path::new("D:\\a\\very\\long\\folder\\name\\that\\goes\\on")).starts_with('…'));
     }
 }

@@ -632,9 +632,9 @@ impl Chart<'_> {
                     .forecast
                     .as_ref()
                     .and_then(|fc| Ahead::of(&se.points, fc, now))
-                    .map(|a| {
-                        let (p, q) = a.clipped(frame.t1);
-                        (a, (xt(p.0), yv(p.1)), (xt(q.0), yv(q.1)))
+                    .and_then(|a| {
+                        let (p, q) = a.clipped(frame.t1)?;
+                        Some((a, (xt(p.0), yv(p.1)), (xt(q.0), yv(q.1))))
                     });
                 drawn.push(Drawn {
                     entry: ei,
@@ -955,12 +955,18 @@ fn moved(hwnd: HWND, x: i32, y: i32) {
                     if let Some(br) = s.brush(now) {
                         let dt = br.t(fx) - br.t(x0);
                         s.shown.view = match grab {
-                            Grab::Left => {
-                                chart::fixed((frame.t0 + dt).min(frame.t1 - chart::MIN_VIEW_MS), frame.t1, now)
-                            }
-                            Grab::Right => {
-                                chart::fixed(frame.t0, (frame.t1 + dt).max(frame.t0 + chart::MIN_VIEW_MS), now)
-                            }
+                            Grab::Left => chart::fixed(
+                                (frame.t0 + dt)
+                                    .clamp(br.d0.min(frame.t1 - chart::MIN_VIEW_MS), frame.t1 - chart::MIN_VIEW_MS),
+                                frame.t1,
+                                now,
+                            ),
+                            Grab::Right => chart::fixed(
+                                frame.t0,
+                                (frame.t1 + dt)
+                                    .clamp(frame.t0 + chart::MIN_VIEW_MS, br.d1.max(frame.t0 + chart::MIN_VIEW_MS)),
+                                now,
+                            ),
                             Grab::Body | Grab::Track => chart::pan(&frame, dt),
                         };
                     }
@@ -1197,6 +1203,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let fresh = with(|s| match s.news.try_iter().last() {
                 Some(d) => {
                     s.data = Some(d);
+                    // the cards may have moved: a press or a lit card from before means nothing now
+                    s.pressed = None;
+                    s.hover = None;
                     true
                 }
                 None => false,

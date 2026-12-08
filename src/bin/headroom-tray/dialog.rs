@@ -246,7 +246,8 @@ pub fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
                 pidlRoot: null_mut(),
                 pszDisplayName: null_mut(),
                 lpszTitle: title.as_ptr(),
-                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                // the new-style browser needs COM in this (single-threaded) mode; without it, the plain one
+                ulFlags: BIF_RETURNONLYFSDIRS | if com >= 0 { BIF_NEWDIALOGSTYLE } else { 0 },
                 lpfn: None,
                 lParam: 0,
                 iImage: 0,
