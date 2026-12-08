@@ -39,6 +39,26 @@ pub fn is_ours(v: &Value) -> bool {
     })
 }
 
+/// A Claude folder's status line: none, Headroom's, or another program's (which Headroom would keep running).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Statusline {
+    Off,
+    Ours,
+    Other,
+}
+
+/// What `dir`'s settings say now (a file that cannot be read counts as none).
+pub fn statusline_of(dir: &Path) -> Statusline {
+    match read_settings(&dir.join("settings.json"))
+        .ok()
+        .and_then(|m| m.get("statusLine").cloned())
+    {
+        None => Statusline::Off,
+        Some(v) if is_ours(&v) => Statusline::Ours,
+        Some(_) => Statusline::Other,
+    }
+}
+
 pub fn claude(dir: &Path, exe: &Path, action: Action, store: &Store) -> Result<Outcome, String> {
     let settings = dir.join("settings.json");
     let id = paths::folder_id(dir);

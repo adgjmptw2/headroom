@@ -155,16 +155,99 @@ pub fn find_agy() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Saves the user's name and hidden flag for one account as an `[[account]]` in the file at `path`, keeping its other
-/// settings (comments are not kept). A blank name that is not hidden removes the entry. Written to a temporary file
-/// and moved into place, and only if the result still loads.
-pub fn save_account(path: &Path, entry: AccountEntry) -> Result<(), String> {
+/// The file at `path` as a table (empty when there is no file).
+fn read_table(path: &Path) -> Result<toml::Table, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let mut table: toml::Table = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+    text.parse().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes `table` to `path` if it still loads: to a temporary file, then moved into place.
+fn write_table(path: &Path, table: &toml::Table) -> Result<(), String> {
+    let out = toml::to_string(table).map_err(|e| e.to_string())?;
+    Config::from_text(path.to_path_buf(), Some(&out))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, out).map_err(|e| e.to_string())?;
+    crate::store::replace_file(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Adds a `[[claude]]` or `[[codex]]` folder called `name` to the file at `path`. The first one added keeps the folder
+/// used until now (as `default`), so its account does not disappear. A folder or name that is there already is
+/// refused; nothing is written unless the result loads.
+pub fn add_folder(path: &Path, vendor: Vendor, name: &str, dir: &Path) -> Result<(), String> {
+    let (key, default) = match vendor {
+        Vendor::Claude => ("claude", default_claude_dir()),
+        Vendor::Codex => ("codex", default_codex_dir()),
+        _ => return Err("Claude·Codex 폴더만 추가할 수 있음".to_owned()),
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("이름이 비었음".to_owned());
+    }
+    let mut table = read_table(path)?;
+    let mut list = match table.remove(key) {
+        Some(toml::Value::Array(a)) => a,
+        Some(_) => return Err(format!("{}: [[{key}]] 모양이 아님", path.display())),
+        None => Vec::new(),
+    };
+    let entry = |name: &str, dir: &Path| {
+        let mut t = toml::Table::new();
+        t.insert("name".to_owned(), toml::Value::String(name.to_owned()));
+        t.insert("dir".to_owned(), toml::Value::String(dir.display().to_string()));
+        toml::Value::Table(t)
+    };
+    if list.is_empty() {
+        list.push(entry("default", &default));
+    }
+    list.push(entry(name, dir));
+    table.insert(key.to_owned(), toml::Value::Array(list));
+    write_table(path, &table).map_err(|e| {
+        if e.contains("appears twice") {
+            "같은 이름이나 폴더가 이미 있음".to_owned()
+        } else {
+            e
+        }
+    })
+}
+
+/// What starts a tool on the login in `dir`, for the user to paste into a terminal (cmd or PowerShell): Claude Code
+/// (then `/login` in it) or `codex login`. Never run here.
+pub fn login_command(vendor: Vendor, dir: &Path) -> Option<String> {
+    let d = dir.display();
+    match vendor {
+        Vendor::Claude => Some(format!("cmd /c \"set CLAUDE_CONFIG_DIR={d}&& claude\"")),
+        Vendor::Codex => Some(format!("cmd /c \"set CODEX_HOME={d}&& codex login\"")),
+        Vendor::Agy | Vendor::OpenCode => None,
+    }
+}
+
+/// A folder for a narrow line: `~` for the home folder, the end kept when it is long.
+pub fn short_path(dir: &Path) -> String {
+    let home = paths::home();
+    let s = match dir.strip_prefix(&home) {
+        Ok(rest) if !rest.as_os_str().is_empty() => format!("~\\{}", rest.display()),
+        Ok(_) => "~".to_owned(),
+        Err(_) => dir.display().to_string(),
+    };
+    let n = s.chars().count();
+    if n > 30 {
+        format!("…{}", s.chars().skip(n - 29).collect::<String>())
+    } else {
+        s
+    }
+}
+
+/// Saves the user's name and hidden flag for one account as an `[[account]]` in the file at `path`, keeping its other
+/// settings (comments are not kept). A blank name that is not hidden removes the entry. Written to a temporary file
+/// and moved into place, and only if the result still loads.
+pub fn save_account(path: &Path, entry: AccountEntry) -> Result<(), String> {
+    let mut table = read_table(path)?;
     let mut list: Vec<AccountEntry> = match table.remove("account") {
         Some(v) => v.try_into().map_err(|e| format!("{}: {e}", path.display()))?,
         None => Vec::new(),
@@ -185,14 +268,7 @@ pub fn save_account(path: &Path, entry: AccountEntry) -> Result<(), String> {
             toml::Value::try_from(&list).map_err(|e| e.to_string())?,
         );
     }
-    let out = toml::to_string(&table).map_err(|e| e.to_string())?;
-    Config::from_text(path.to_path_buf(), Some(&out))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, out).map_err(|e| e.to_string())?;
-    crate::store::replace_file(&tmp, path).map_err(|e| e.to_string())
+    write_table(path, &table)
 }
 
 impl Config {
@@ -423,5 +499,38 @@ mod tests {
         assert_eq!(c.opencode_auth.as_deref(), Some(auth.as_path()));
         let off = cfg(&format!("[opencode]\nenabled = false\nauth = '{}'\n", auth.display())).unwrap();
         assert!(off.opencode_auth.is_none() && off.of(Vendor::OpenCode).count() == 0);
+    }
+
+    #[test]
+    fn adding_a_folder_keeps_the_one_in_use_and_refuses_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.toml");
+        std::fs::write(
+            &path,
+            "[[account]]\nvendor = \"claude\"\nid = \"id:a\"\nname = \"개인\"\n",
+        )
+        .unwrap();
+        add_folder(&path, Vendor::Claude, "회사", Path::new("D:/claude-work")).unwrap();
+        let cfg = Config::from_text(path.clone(), Some(&std::fs::read_to_string(&path).unwrap())).unwrap();
+        let names: Vec<&str> = cfg.of(Vendor::Claude).map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["default", "회사"], "the folder in use stays");
+        assert_eq!(cfg.overrides.len(), 1, "names given before are kept");
+        assert!(
+            add_folder(&path, Vendor::Claude, "또", Path::new("D:/claude-work/")).is_err(),
+            "same folder"
+        );
+        assert!(
+            add_folder(&path, Vendor::Claude, "회사", Path::new("E:/x")).is_err(),
+            "same name"
+        );
+        assert!(add_folder(&path, Vendor::Agy, "x", Path::new("E:/x")).is_err());
+        let cmd = login_command(Vendor::Claude, Path::new("D:\\claude work")).unwrap();
+        assert_eq!(cmd, "cmd /c \"set CLAUDE_CONFIG_DIR=D:\\claude work&& claude\"");
+        assert!(
+            login_command(Vendor::Codex, Path::new("D:\\c"))
+                .unwrap()
+                .ends_with("codex login\"")
+        );
+        assert!(short_path(Path::new("D:\\a\\very\\long\\folder\\name\\that\\goes\\on")).starts_with('…'));
     }
 }

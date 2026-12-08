@@ -216,6 +216,114 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Runs a system dialog over `owner` as the name dialog does: the panel stays open meanwhile, and clicks queued while it
+/// was up are dropped afterwards.
+fn modal<R>(f: impl FnOnce() -> R) -> Option<R> {
+    if is_open() {
+        return None;
+    }
+    OPEN.with(|o| o.set(true));
+    let r = f();
+    OPEN.with(|o| o.set(false));
+    CLOSED.with(|c| c.set(true));
+    Some(r)
+}
+
+/// Asks for a folder (Windows' folder browser). `None` when cancelled.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::{
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+    };
+    let title = wide(title);
+    modal(|| {
+        // SAFETY: COM for this thread while the browser is up (undone only if this call set it up or matched it), one
+        // folder browser owned by `owner`, its result copied out and freed.
+        unsafe {
+            let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let info = BROWSEINFOW {
+                hwndOwner: owner,
+                pidlRoot: null_mut(),
+                pszDisplayName: null_mut(),
+                lpszTitle: title.as_ptr(),
+                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                lpfn: None,
+                lParam: 0,
+                iImage: 0,
+            };
+            let item = SHBrowseForFolderW(&info);
+            let mut out = None;
+            if !item.is_null() {
+                let mut buf = [0u16; 1024];
+                if SHGetPathFromIDListW(item, buf.as_mut_ptr()) != 0 {
+                    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                    out = Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])));
+                }
+                CoTaskMemFree(item.cast());
+            }
+            if com >= 0 {
+                CoUninitialize();
+            }
+            out
+        }
+    })
+    .flatten()
+    .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Asks yes or no in a Windows message box over `owner`.
+pub fn confirm(owner: HWND, title: &str, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONQUESTION, MB_OKCANCEL, MessageBoxW};
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: a standard modal message box owned by `owner`.
+    modal(|| unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION) == IDOK })
+        .unwrap_or(false)
+}
+
+/// Puts `text` on the clipboard. Whether it worked (another program can hold the clipboard for a moment).
+pub fn copy_text(owner: HWND, text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    let data = wide(text);
+    let bytes = data.len() * 2;
+    // SAFETY: a movable global block of `bytes` filled with the UTF-16 text and its NUL; on success the clipboard owns
+    // it, otherwise it is freed here.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            return false;
+        }
+        let at = GlobalLock(mem);
+        if at.is_null() {
+            GlobalFree(mem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), at.cast::<u8>(), bytes);
+        GlobalUnlock(mem);
+        let mut open = false;
+        for _ in 0..5 {
+            if OpenClipboard(owner) != 0 {
+                open = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !open {
+            GlobalFree(mem);
+            return false;
+        }
+        EmptyClipboard();
+        let set = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        CloseClipboard();
+        if !set {
+            GlobalFree(mem);
+        }
+        set
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

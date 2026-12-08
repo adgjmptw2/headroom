@@ -73,6 +73,37 @@ pub struct AccountRow {
     pub hidden: bool,
 }
 
+/// A Claude or Codex config folder, for the 계정 tab's folder rows (a Claude folder's own account row goes away once its
+/// logins are told apart; these stay).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderRow {
+    pub vendor: Vendor,
+    pub name: String,
+    pub dir: std::path::PathBuf,
+    /// `~\.claude`, the end of a long one.
+    pub path: String,
+    /// Claude only: its status line.
+    pub statusline: Option<crate::setup::Statusline>,
+}
+
+/// The folders in the settings (Claude and Codex).
+pub fn folder_rows(cfg: &crate::config::Config) -> Vec<FolderRow> {
+    cfg.accounts
+        .iter()
+        .filter(|a| matches!(a.vendor, Vendor::Claude | Vendor::Codex))
+        .filter_map(|a| {
+            let dir = a.dir.clone()?;
+            Some(FolderRow {
+                vendor: a.vendor,
+                name: a.name.clone(),
+                path: crate::config::short_path(&dir),
+                statusline: (a.vendor == Vendor::Claude).then(|| crate::setup::statusline_of(&dir)),
+                dir,
+            })
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub tooltip: String,
@@ -83,6 +114,8 @@ pub struct View {
     pub panel: Vec<PanelGroup>,
     /// Every account, for the 계정 tab.
     pub accounts: Vec<AccountRow>,
+    /// The config folders, for the 계정 tab.
+    pub folders: Vec<FolderRow>,
     /// When the view was made, `15:54`.
     pub made_at: String,
 }
@@ -174,6 +207,7 @@ pub fn build(views: &[AccountView], parts: &[String], now_ms: i64) -> View {
         fill,
         panel,
         accounts: views.iter().map(account_row).collect(),
+        folders: Vec::new(),
         made_at: time::local_short(now_ms / 1000, now_ms),
     }
 }

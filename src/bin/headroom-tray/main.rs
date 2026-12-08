@@ -363,7 +363,9 @@ mod app {
         let views = report::build(&cfg, &latest, &state, &BTreeMap::new(), now);
         let people = Directory::new(Some(&cfg), &state);
         let parts = line::parts(Some(&cfg), &latest, None, now, &people);
-        tray_view::build(&views, &parts, now)
+        let mut view = tray_view::build(&views, &parts, now);
+        view.folders = tray_view::folder_rows(&cfg);
+        view
     }
 
     fn menu(v: &View) -> Menu {

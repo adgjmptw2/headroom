@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use headroom::config::{self, AccountEntry};
 use headroom::game_guard;
 use headroom::panel_layout::{self, Align, Font as Role, Hit, Ink, Input, Item, Layout, Rect, Surface, Tab};
-use headroom::tray_view::{AccountRow, PanelGroup, View};
+use headroom::tray_view::{AccountRow, FolderRow, PanelGroup, View};
 use headroom::ui_config::{self, PanelStyle, ThemeChoice, UiConfig};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -47,6 +47,8 @@ const SHADOW: i32 = 18;
 /// A click on the icon this soon after the panel lost focus is the click that closed it (focus moved to the taskbar
 /// before the click reached us): it must not open the panel again.
 const REOPEN_GUARD: Duration = Duration::from_millis(400);
+/// How long a button's message stays.
+const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// How often a pinned panel looks for a running game (a process list snapshot).
 const GAME_CHECK: Duration = Duration::from_secs(5);
 
@@ -61,6 +63,9 @@ struct Screen {
 struct State {
     groups: Vec<PanelGroup>,
     accounts: Vec<AccountRow>,
+    folders: Vec<FolderRow>,
+    /// What a button just did, shown for a few seconds in place of the time line.
+    notice: Option<(String, Instant)>,
     /// An account was renamed or hidden: the view is made again from the saved file (nothing is read anew).
     reshow: bool,
     made_at: String,
@@ -122,6 +127,8 @@ impl State {
             tab: self.tab,
             ui: &self.ui,
             autostart: self.autostart,
+            folders: &self.folders,
+            notice: self.notice.as_ref().map(|(n, _)| n.as_str()),
         });
         let need = |len: i32| f64::from(len + 2 * SHADOW);
         let (work, s) = (self.screen.work, self.screen.scale);
@@ -221,6 +228,8 @@ impl Panel {
             let mut st = State {
                 groups: view.panel.clone(),
                 accounts: view.accounts.clone(),
+                folders: view.folders.clone(),
+                notice: None,
                 reshow: false,
                 made_at: view.made_at.clone(),
                 reading: false,
@@ -324,6 +333,7 @@ impl Panel {
         let changed = with(|s| {
             if s.groups == view.panel
                 && s.accounts == view.accounts
+                && s.folders == view.folders
                 && s.made_at == view.made_at
                 && s.reading == reading
             {
@@ -331,6 +341,7 @@ impl Panel {
             }
             s.groups = view.panel.clone();
             s.accounts = view.accounts.clone();
+            s.folders = view.folders.clone();
             s.made_at = view.made_at.clone();
             s.reading = reading;
             s.relayout();
@@ -366,6 +377,16 @@ impl Panel {
     /// and keep a pinned one out of the way of full-screen apps and games.
     pub fn tick(&self) {
         let open = self.is_open();
+        // a button's message goes after a few seconds
+        if with(|s| s.notice.as_ref().is_some_and(|(_, at)| at.elapsed() >= NOTICE_FOR)).unwrap_or(false) {
+            with(|s| {
+                s.notice = None;
+                s.relayout();
+            });
+            if open {
+                redraw(self.hwnd, false);
+            }
+        }
         let Some((pinned, active, fg_at_open, suppressed)) =
             with(|s| (s.ui.pinned, s.active, s.foreground_at_open, s.suppressed))
         else {
@@ -510,6 +531,122 @@ pub fn flush_settings() {
     write_newest();
 }
 
+/// Shows `text` in place of the time line for a few seconds.
+fn notify(hwnd: HWND, text: impl Into<String>) {
+    let text = text.into();
+    with(|s| {
+        s.notice = (!text.is_empty()).then(|| (text, Instant::now()));
+        s.relayout();
+    });
+    redraw(hwnd, false);
+}
+
+/// The 계정 tab's folder buttons. Native dialogs run their own message loops, so they are called outside the state.
+fn folder_action(hwnd: HWND, hit: Hit) {
+    let folder = |i: usize| with(|s| s.folders.get(i).cloned()).flatten();
+    match hit {
+        Hit::AddFolder(vendor) => {
+            let tool = if vendor == headroom::model::Vendor::Claude {
+                "Claude"
+            } else {
+                "Codex"
+            };
+            let Some(dir) = dialog::pick_folder(hwnd, &format!("{tool} 설정 폴더 고르기")) else {
+                return;
+            };
+            let base = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Some(name) = dialog::ask_name(hwnd, "폴더 이름", &base) else {
+                return;
+            };
+            match config::add_folder(&config::config_path(), vendor, &name, &dir) {
+                Ok(()) => {
+                    with(|s| s.reshow = true);
+                    notify(hwnd, "추가됨 · 명령 복사로 그 폴더에 로그인");
+                }
+                Err(e) => notify(hwnd, e),
+            }
+        }
+        Hit::CopyLogin(i) => {
+            let Some(f) = folder(i) else {
+                return;
+            };
+            let Some(cmd) = config::login_command(f.vendor, &f.dir) else {
+                return;
+            };
+            let after = if f.vendor == headroom::model::Vendor::Claude {
+                "복사됨 · 터미널에 붙여 넣고 /login"
+            } else {
+                "복사됨 · 터미널에 붙여 넣기"
+            };
+            notify(
+                hwnd,
+                if dialog::copy_text(hwnd, &cmd) {
+                    after
+                } else {
+                    "복사하지 못함"
+                },
+            );
+        }
+        Hit::Statusline(i) => {
+            let Some(f) = folder(i) else {
+                return;
+            };
+            notify(hwnd, connect_statusline(hwnd, &f));
+            with(|s| s.reshow = true);
+        }
+        _ => {}
+    }
+}
+
+/// Connects a Claude folder's status line to Headroom, or takes it back, after asking; what happened.
+fn connect_statusline(hwnd: HWND, f: &FolderRow) -> String {
+    use headroom::setup::{self, Action, Statusline};
+    // the status line runs `headroom.exe` (next to this program), never the tray
+    let Some(exe) = std::env::current_exe()
+        .ok()
+        .map(|e| e.with_file_name("headroom.exe"))
+        .filter(|e| e.is_file())
+    else {
+        return "headroom.exe를 찾지 못함".to_owned();
+    };
+    let store = headroom::store::Store::new(headroom::paths::data_dir());
+    let settings = f.dir.join("settings.json");
+    let undo = f.statusline == Some(Statusline::Ours);
+    let ask = if undo {
+        format!("{}의 상태줄을 Headroom 연결 전으로 되돌립니다.", settings.display())
+    } else {
+        let kept = if f.statusline == Some(Statusline::Other) {
+            "\n지금 쓰던 상태줄은 그대로 함께 실행됩니다."
+        } else {
+            ""
+        };
+        format!(
+            "{}의 상태줄을 Headroom으로 연결합니다.\n원래 파일은 settings.json.headroom-backup으로 남습니다.{kept}",
+            settings.display()
+        )
+    };
+    if !dialog::confirm(
+        hwnd,
+        if undo {
+            "상태줄 연결 해제"
+        } else {
+            "상태줄 연결"
+        },
+        &ask,
+    ) {
+        return String::new();
+    }
+    let action = if undo { Action::Undo } else { Action::Apply };
+    match setup::claude(&f.dir, &exe, action, &store) {
+        Ok(_) if undo => "연결 해제함".to_owned(),
+        Ok(_) => "연결됨 · Claude Code가 답할 때마다 기록".to_owned(),
+        Err(e) => e,
+    }
+}
+
 /// Renames or hides one account: asks for the name in a native window (outside the state: that window runs its own
 /// message loop), saves `accounts.toml`, then has the view made again.
 fn edit_account(hwnd: HWND, hit: Hit) {
@@ -560,6 +697,10 @@ fn act(hwnd: HWND, hit: Hit) {
     }
     if hit == Hit::Analysis {
         with(|s| s.analysis = true);
+        return;
+    }
+    if matches!(hit, Hit::AddFolder(_) | Hit::CopyLogin(_) | Hit::Statusline(_)) {
+        folder_action(hwnd, hit);
         return;
     }
     if hit == Hit::Autostart {
@@ -628,7 +769,10 @@ fn act(hwnd: HWND, hit: Hit) {
             | Hit::CardPage(_)
             | Hit::Windows(_)
             | Hit::Span(_)
-            | Hit::Autostart => {}
+            | Hit::Autostart
+            | Hit::AddFolder(_)
+            | Hit::CopyLogin(_)
+            | Hit::Statusline(_) => {}
         }
         s.relayout();
         (save.then(|| s.ui.clone()), replace, activate)
@@ -1389,6 +1533,28 @@ pub(crate) mod tests {
             row(Vendor::Agy, "id:d", "cd…2@gmail.com", "값 없음", false, false),
             row(Vendor::OpenCode, "opencode", "default", "방금", false, false),
         ];
+        let folder = |vendor, name: &str, path: &str, statusline| FolderRow {
+            vendor,
+            name: name.into(),
+            dir: path.into(),
+            path: path.into(),
+            statusline,
+        };
+        let folders = [
+            folder(
+                Vendor::Claude,
+                "default",
+                "~\\.claude",
+                Some(headroom::setup::Statusline::Ours),
+            ),
+            folder(
+                Vendor::Claude,
+                "회사",
+                "D:\\claude-work",
+                Some(headroom::setup::Statusline::Off),
+            ),
+            folder(Vendor::Codex, "default", "~\\.codex", None),
+        ];
         for (style, sname) in styles {
             for (mode, dark, scale) in [("dark", true, 1.0), ("light", false, 1.5)] {
                 for (tab, tname) in [
@@ -1412,6 +1578,8 @@ pub(crate) mod tests {
                         tab,
                         ui: &ui,
                         autostart: true,
+                        folders: &folders,
+                        notice: None,
                     });
                     let name = format!("{sname}-{tname}-{mode}");
                     let hover = Some(Hit::Refresh);

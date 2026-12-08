@@ -4,7 +4,8 @@
 //! a screen.
 
 use crate::model::Vendor;
-use crate::tray_view::{AccountRow, Level, PanelGroup, PanelRow};
+use crate::setup::Statusline;
+use crate::tray_view::{AccountRow, FolderRow, Level, PanelGroup, PanelRow};
 use crate::ui_config::{BarStyle, PanelStyle, ThemeChoice, UiConfig, WidgetMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,6 +72,12 @@ pub enum Hit {
     Span(crate::chart::Span),
     /// Start the tray at log-in.
     Autostart,
+    /// Add a config folder for this tool.
+    AddFolder(Vendor),
+    /// Copy the login command of the folder at this index of `Input::folders`.
+    CopyLogin(usize),
+    /// Connect (or disconnect) the Claude status line of the folder at this index of `Input::folders`.
+    Statusline(usize),
 }
 
 /// Text colour roles; the window maps them to the theme.
@@ -305,6 +312,10 @@ pub struct Input<'a> {
     pub ui: &'a UiConfig,
     /// The tray starts at log-in.
     pub autostart: bool,
+    /// The config folders, for the 계정 tab.
+    pub folders: &'a [FolderRow],
+    /// A short message in place of the time line (what a button just did).
+    pub notice: Option<&'a str>,
 }
 
 /// Card width.
@@ -381,13 +392,13 @@ pub fn layout(input: &Input) -> Layout {
             PanelStyle::Dots => dots(&mut l, input.groups, y),
             PanelStyle::Terminal => terminal(&mut l, input.groups, y),
         },
-        Tab::Accounts => accounts(&mut l, input.accounts, y, st),
+        Tab::Accounts => accounts(&mut l, input.accounts, input.folders, y, st),
         Tab::Settings => settings(&mut l, input.ui, input.autostart, y),
     };
-    let status = if input.reading {
-        "읽는 중…".to_owned()
-    } else {
-        format!("{} 기준", input.made_at)
+    let status = match input.notice {
+        Some(n) => n.to_owned(),
+        None if input.reading => "읽는 중…".to_owned(),
+        None => format!("{} 기준", input.made_at),
     };
     l.items.push(text(
         Rect::new(0, y + 6, WIDTH, 18),
@@ -920,13 +931,18 @@ fn terminal(l: &mut Layout, groups: &[PanelGroup], mut y: i32) -> i32 {
 }
 
 /// The 계정 tab: a card per tool, a line per account with its name and state, and buttons to rename or hide it.
-fn accounts(l: &mut Layout, rows: &[AccountRow], mut y: i32, style: PanelStyle) -> i32 {
+fn accounts(l: &mut Layout, rows: &[AccountRow], folders: &[FolderRow], mut y: i32, style: PanelStyle) -> i32 {
     const HEAD: i32 = 38;
     const ROW: i32 = 50;
     const NAME_W: i32 = 52;
     const HIDE_W: i32 = 60;
+    /// The folder rows: their heading, then one each.
+    const SUB: i32 = 26;
+    const FROW: i32 = 46;
+    const COPY_W: i32 = 64;
+    const LINE_W: i32 = 72;
     let pad = side(style);
-    if rows.is_empty() {
+    if rows.is_empty() && folders.is_empty() {
         return nothing_yet(l, pad, y);
     }
     let cw = WIDTH - 2 * pad;
@@ -934,14 +950,17 @@ fn accounts(l: &mut Layout, rows: &[AccountRow], mut y: i32, style: PanelStyle) 
     let mut first = true;
     for vendor in [Vendor::Claude, Vendor::Codex, Vendor::Agy, Vendor::OpenCode] {
         let mine: Vec<(usize, &AccountRow)> = rows.iter().enumerate().filter(|(_, r)| r.vendor == vendor).collect();
-        if mine.is_empty() {
+        let dirs: Vec<(usize, &FolderRow)> = folders.iter().enumerate().filter(|(_, f)| f.vendor == vendor).collect();
+        if mine.is_empty() && dirs.is_empty() {
             continue;
         }
+        let has_dirs = matches!(vendor, Vendor::Claude | Vendor::Codex);
         if !first {
             y += 8;
         }
         first = false;
-        let card = Rect::new(pad, y, cw, HEAD + mine.len() as i32 * ROW);
+        let dir_h = if has_dirs { SUB + dirs.len() as i32 * FROW } else { 0 };
+        let card = Rect::new(pad, y, cw, HEAD + mine.len() as i32 * ROW + dir_h);
         l.items.push(Item::Panel {
             r: card,
             surface: Surface::Card,
@@ -958,6 +977,16 @@ fn accounts(l: &mut Layout, rows: &[AccountRow], mut y: i32, style: PanelStyle) 
             Font::Heading,
             Align::Left,
         ));
+        if has_dirs {
+            let r = Rect::new(x0 + w - 64, card.y + 7, 64, 24);
+            let hit = Hit::AddFolder(vendor);
+            l.items.push(Item::Action {
+                r,
+                text: "+ 폴더".into(),
+                hit,
+            });
+            l.hits.push((r, hit));
+        }
         for (k, (i, row)) in mine.iter().enumerate() {
             let ry = card.y + HEAD + k as i32 * ROW;
             l.items.push(Item::Rule {
@@ -1001,6 +1030,64 @@ fn accounts(l: &mut Layout, rows: &[AccountRow], mut y: i32, style: PanelStyle) 
                     hit,
                 });
                 l.hits.push((r, hit));
+            }
+        }
+        if has_dirs {
+            let sy = card.y + HEAD + mine.len() as i32 * ROW;
+            l.items.push(Item::Rule {
+                r: Rect::new(x0, sy, w, 1),
+            });
+            l.items.push(text(
+                Rect::new(x0, sy + 6, w, 16),
+                "폴더",
+                Ink::Tertiary,
+                Font::Small,
+                Align::Left,
+            ));
+            for (k, (i, f)) in dirs.iter().enumerate() {
+                let ry = sy + SUB + k as i32 * FROW;
+                let mut bx = x0 + w;
+                let mut buttons = Vec::new();
+                if let Some(state) = f.statusline {
+                    bx -= LINE_W;
+                    let label = if state == Statusline::Ours {
+                        "연결 해제"
+                    } else {
+                        "상태줄 연결"
+                    };
+                    buttons.push((bx, LINE_W, label, Hit::Statusline(*i)));
+                    bx -= 6;
+                }
+                bx -= COPY_W;
+                buttons.push((bx, COPY_W, "명령 복사", Hit::CopyLogin(*i)));
+                let tw = bx - 8 - x0;
+                l.items.push(text(
+                    Rect::new(x0, ry + 4, tw, 18),
+                    &f.name,
+                    Ink::Primary,
+                    Font::Body,
+                    Align::Left,
+                ));
+                let sub = match f.statusline {
+                    Some(Statusline::Ours) => format!("{} · 상태줄 연결됨", f.path),
+                    _ => f.path.clone(),
+                };
+                l.items.push(text(
+                    Rect::new(x0, ry + 23, tw, 15),
+                    &sub,
+                    Ink::Tertiary,
+                    Font::Small,
+                    Align::Left,
+                ));
+                for (bx, bw, label, hit) in buttons {
+                    let r = Rect::new(bx, ry + 8, bw, 26);
+                    l.items.push(Item::Action {
+                        r,
+                        text: label.into(),
+                        hit,
+                    });
+                    l.hits.push((r, hit));
+                }
             }
         }
         y = card.bottom();
@@ -1438,6 +1525,8 @@ mod tests {
             tab,
             ui,
             autostart: false,
+            folders: &[],
+            notice: None,
         }
     }
 
