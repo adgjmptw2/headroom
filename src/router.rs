@@ -6,7 +6,6 @@
 use serde::Serialize;
 
 use crate::model::{FIVE_HOUR, MONTHLY, Vendor, WEEKLY};
-use crate::predict::FULL;
 use crate::report::AccountView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -267,18 +266,31 @@ pub struct Room {
     pub why: Vec<String>,
 }
 
-/// The account of `vendor` that would be used: the one named (name or id), else the one logged in now (the first of
-/// several), never a hidden one.
-fn pick<'a>(views: &'a [AccountView], vendor: Vendor, account: Option<&str>) -> Option<&'a AccountView> {
-    let mut of = views.iter().filter(|v| v.vendor == vendor && !v.hidden);
+/// The account of `vendor` that would be used: the one named (name or id); else the one `in_use` names (the folder the
+/// tool uses in this environment, e.g. `CODEX_HOME`'s); else the one logged in now (the first of several). Never a
+/// hidden one, and only tools that are in the settings (a turned-off tool's old readings are not a tool to use).
+fn pick<'a>(
+    views: &'a [AccountView],
+    vendor: Vendor,
+    account: Option<&str>,
+    in_use: Option<&str>,
+) -> Option<&'a AccountView> {
+    let mut of = views.iter().filter(|v| v.vendor == vendor && !v.hidden && v.in_config);
     match account {
         Some(a) => of.find(|v| v.name == a || v.id == a),
         None => {
             let all: Vec<&AccountView> = of.collect();
-            all.iter().find(|v| v.active).or(all.first()).copied()
+            all.iter()
+                .find(|v| in_use.is_some_and(|id| v.id == id))
+                .or_else(|| all.iter().find(|v| v.active))
+                .or(all.first())
+                .copied()
         }
     }
 }
+
+/// Used up for routing: a monthly meter at 100 % (the tool says so; 99.5 is only the forecast's cut-off).
+const MONTH_FULL: f64 = 100.0;
 
 /// The room an account has: the highest use of each window across its model groups (0 once a window reset).
 pub fn room(v: &AccountView, limits: Limits) -> Room {
@@ -297,11 +309,12 @@ pub fn room(v: &AccountView, limits: Limits) -> Room {
     if let Some(u) = five_hour.filter(|u| *u >= limits.five_hour) {
         why.push(format!("5시간 {u:.0}% (기준 {:.0}%)", limits.five_hour));
     }
-    if monthly.is_some_and(|u| u >= FULL) {
+    if monthly.is_some_and(|u| u >= MONTH_FULL) {
         why.push("월간 다 씀".to_owned());
     }
     let over = !why.is_empty();
-    if v.windows.is_empty() {
+    // no 5-hour, weekly or monthly reading (none, or only windows of unknown length): nothing is known
+    if five_hour.is_none() && weekly.is_none() && monthly.is_none() {
         why.push("한도 기록 없음".to_owned());
     }
     Room {
@@ -337,8 +350,15 @@ pub struct Route {
     pub handoff: bool,
 }
 
-pub fn route(views: &[AccountView], tool: Vendor, account: Option<&str>, limits: Limits) -> Route {
-    let Some(mine) = pick(views, tool, account).map(|v| room(v, limits)) else {
+/// `in_use`: the account id of the folder each tool uses in this environment, when known.
+pub fn route(
+    views: &[AccountView],
+    tool: Vendor,
+    account: Option<&str>,
+    in_use: &dyn Fn(Vendor) -> Option<String>,
+    limits: Limits,
+) -> Route {
+    let Some(mine) = pick(views, tool, account, in_use(tool).as_deref()).map(|v| room(v, limits)) else {
         return Route {
             tool: None,
             alternative: None,
@@ -354,7 +374,7 @@ pub fn route(views: &[AccountView], tool: Vendor, account: Option<&str>, limits:
     }
     let alternative = others(tool)
         .into_iter()
-        .filter_map(|v| pick(views, v, None))
+        .filter_map(|v| pick(views, v, None, in_use(v).as_deref()))
         .map(|v| room(v, limits))
         .find(|r| !r.over && r.why.is_empty());
     Route {
@@ -508,22 +528,66 @@ mod tests {
                 &[("five_hour", 20.0, false), ("weekly", 30.0, false)],
             ),
         ];
-        let r = route(&views, Vendor::Codex, None, Limits::default());
+        let r = route(&views, Vendor::Codex, None, &|_| None, Limits::default());
         assert!(r.handoff);
         assert_eq!(r.tool.as_ref().unwrap().account, "gpt-a");
         assert_eq!(r.tool.as_ref().unwrap().why, ["주간 72% (기준 70%)"]);
         assert_eq!(r.alternative.as_ref().unwrap().vendor, Vendor::Agy);
         // the window reset since: 0, so no hand-off
         let reset = [view(Vendor::Codex, "gpt-a", true, &[("weekly", 72.0, true)])];
-        assert!(!route(&reset, Vendor::Codex, None, Limits::default()).handoff);
+        assert!(!route(&reset, Vendor::Codex, None, &|_| None, Limits::default()).handoff);
         // 5-hour at 85 is over
         let busy = [view(Vendor::Codex, "gpt-a", true, &[("five_hour", 85.0, false)])];
-        let r = route(&busy, Vendor::Codex, None, Limits::default());
+        let r = route(&busy, Vendor::Codex, None, &|_| None, Limits::default());
         assert!(r.handoff && r.alternative.is_none());
         // naming the account checks that one
-        let r = route(&views, Vendor::Codex, Some("gpt-b"), Limits::default());
+        let r = route(&views, Vendor::Codex, Some("gpt-b"), &|_| None, Limits::default());
         assert!(!r.handoff);
         assert_eq!(r.tool.unwrap().account, "gpt-b");
-        assert!(route(&views, Vendor::Claude, None, Limits::default()).tool.is_none());
+        assert!(
+            route(&views, Vendor::Claude, None, &|_| None, Limits::default())
+                .tool
+                .is_none()
+        );
+        // the folder in use now is the one checked, not the first one listed
+        let in_use = |v: Vendor| (v == Vendor::Codex).then(|| "gpt-b".to_owned());
+        assert!(!route(&views, Vendor::Codex, None, &in_use, Limits::default()).handoff);
+        // a turned-off tool, an unknown window, a monthly meter at 99.5: no room known / still usable
+        let mut off = [
+            view(
+                Vendor::Codex,
+                "gpt-a",
+                true,
+                &[("five_hour", 10.0, false), ("weekly", 72.0, false)],
+            ),
+            view(
+                Vendor::Agy,
+                "gemini",
+                true,
+                &[("five_hour", 20.0, false), ("weekly", 30.0, false)],
+            ),
+        ];
+        off[1].in_config = false;
+        assert!(
+            route(&off, Vendor::Codex, None, &|_| None, Limits::default())
+                .alternative
+                .is_none()
+        );
+        let unknown = [
+            view(
+                Vendor::Codex,
+                "gpt-a",
+                true,
+                &[("five_hour", 10.0, false), ("weekly", 72.0, false)],
+            ),
+            view(Vendor::Agy, "gemini", true, &[("unknown", 10.0, false)]),
+        ];
+        assert!(
+            route(&unknown, Vendor::Codex, None, &|_| None, Limits::default())
+                .alternative
+                .is_none()
+        );
+        let month = [view(Vendor::OpenCode, "oc", true, &[("monthly", 99.5, false)])];
+        assert!(!route(&month, Vendor::OpenCode, None, &|_| None, Limits::default()).handoff);
     }
 }

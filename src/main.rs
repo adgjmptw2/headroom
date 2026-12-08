@@ -82,8 +82,8 @@ enum Cmd {
         /// 5-hour use (%) from which the tool is left alone
         #[arg(long, default_value_t = 85.0)]
         max_five_hour: f64,
-        /// Only what is stored; read nothing new
-        #[arg(long)]
+        /// Only what is stored; read nothing new (and ask nobody)
+        #[arg(long, conflicts_with = "use_jev")]
         offline: bool,
         /// Ask Jev too (key from OPENCODE_API_KEY only); its sure answers count
         #[arg(long)]
@@ -344,7 +344,11 @@ fn route(
     };
     let views = report::build(&cfg, &latest, &state, &std::collections::BTreeMap::new(), now);
     let vendor = tool.and_then(vendor_of).unwrap_or(plan.review.tool());
-    let r = router::route(&views, vendor, account, limits);
+    let in_use = |v: Vendor| match v {
+        Vendor::Codex => Some(paths::folder_id(&config::default_codex_dir())),
+        _ => None,
+    };
+    let r = router::route(&views, vendor, account, &in_use, limits);
     let out = json!({
         "source": source,
         "answers": plan,
@@ -486,13 +490,16 @@ fn verify(rv: Option<PathBuf>, timeout_min: u64, args: Vec<String>) -> Result<Ex
     let (code, out, err) = proc::run_hidden_both(&mut cmd, Duration::from_secs(timeout_min.max(1) * 60))?;
     let _ = std::io::stdout().write_all(&out);
     let _ = std::io::stderr().write_all(&err);
-    // no code (ended from outside): incomplete
-    let code = code.unwrap_or(1).clamp(0, 255);
+    // no code (ended from outside) or one outside 0–255 (a crash's status): not a clean check — rv's "incomplete"
+    let exit = match code {
+        Some(c @ 0..=255) => c as u8,
+        _ => 1,
+    };
     let _ = store().log_decision(&json!({
-        "t": time::iso_ms(time::now_ms()), "kind": "verify", "args": args, "code": code,
+        "t": time::iso_ms(time::now_ms()), "kind": "verify", "args": args, "code": code, "exit": exit,
         "secs": started.elapsed().as_secs(),
     }));
-    Ok(ExitCode::from(code as u8))
+    Ok(ExitCode::from(exit))
 }
 
 /// How often the status line starts a background `scan` so the other tools' numbers stay fresh.

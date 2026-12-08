@@ -17,9 +17,12 @@ fn key() -> Option<String> {
 
 /// Asks Jev `questions` about `state`; why not, when there is no key or the call fails.
 pub fn ask(state: &str, questions: &Value) -> Result<Value, String> {
-    let key = key().ok_or("OPENCODE_API_KEY 없음")?;
+    let mut key = key().ok_or("OPENCODE_API_KEY 없음")?;
     let body = json!({ "model": MODEL, "state": state, "questions": questions }).to_string();
-    let (status, out) = crate::net::https("Jev", HOST, "POST", PATH, &key, Some(body.as_bytes()), MAX_BODY)?;
+    let sent = crate::net::https("Jev", HOST, "POST", PATH, &key, Some(body.as_bytes()), MAX_BODY);
+    // SAFETY: zero bytes are valid UTF-8; the key is not kept once sent.
+    unsafe { key.as_bytes_mut().fill(0) };
+    let (status, out) = sent?;
     if status != 200 {
         return Err(format!("Jev HTTP {status}"));
     }

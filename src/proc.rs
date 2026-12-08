@@ -79,7 +79,7 @@ pub fn run_hidden_both(cmd: &mut Command, timeout: Duration) -> Result<Both, Str
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = pipe {
-                let _ = (&mut p).take(8 << 20).read_to_end(&mut buf);
+                let _ = (&mut p).take(64 << 20).read_to_end(&mut buf);
             }
             let _ = tx.send(buf);
         });

@@ -87,8 +87,12 @@ pub fn https(
         } else {
             ""
         };
-        let mut headers: Vec<u16> = format!("Authorization: Bearer {key}\r\nAccept: application/json\r\n{content}")
+        // built piece by piece in UTF-16 only, so no plain copy of the key is left behind
+        let mut headers: Vec<u16> = "Authorization: Bearer "
             .encode_utf16()
+            .chain(key.encode_utf16())
+            .chain("\r\nAccept: application/json\r\n".encode_utf16())
+            .chain(content.encode_utf16())
             .chain([0])
             .collect();
         let data = body.unwrap_or_default();
