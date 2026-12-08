@@ -344,9 +344,20 @@ fn route(
     };
     let views = report::build(&cfg, &latest, &state, &std::collections::BTreeMap::new(), now);
     let vendor = tool.and_then(vendor_of).unwrap_or(plan.review.tool());
+    // the account each tool uses in this environment: Codex's folder (CODEX_HOME), and for Claude the login now in its
+    // folder (CLAUDE_CONFIG_DIR), else that folder's own account
     let in_use = |v: Vendor| match v {
         Vendor::Codex => Some(paths::folder_id(&config::default_codex_dir())),
-        _ => None,
+        Vendor::Claude => {
+            let id = paths::folder_id(&config::default_claude_dir());
+            state
+                .active_login
+                .get(&identity::claude_scope(&id))
+                .filter(|s| s.as_str() != identity::SIGNED_OUT)
+                .cloned()
+                .or(Some(id))
+        }
+        Vendor::Agy | Vendor::OpenCode => None,
     };
     let r = router::route(&views, vendor, account, &in_use, limits);
     let out = json!({
