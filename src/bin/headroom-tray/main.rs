@@ -132,14 +132,23 @@ mod app {
         });
         let mut view = tray_view::build(&[], &[], time::now_ms());
         let mut icon_size = icon::size();
-        let Ok(tray) = TrayIconBuilder::new()
-            .with_tooltip(&view.tooltip)
-            .with_icon(icon::icon(&view, icon_size))
-            .with_menu(Box::new(menu(&view)))
-            .with_menu_on_left_click(false)
-            .build()
-        else {
-            return;
+        // started at log-in the taskbar may not be there yet: keep trying for half a minute
+        let mut tries = 0;
+        let tray = loop {
+            let built = TrayIconBuilder::new()
+                .with_tooltip(&view.tooltip)
+                .with_icon(icon::icon(&view, icon_size))
+                .with_menu(Box::new(menu(&view)))
+                .with_menu_on_left_click(false)
+                .build();
+            match built {
+                Ok(t) => break t,
+                Err(_) if tries < 30 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(_) => return,
+            }
         };
         let panel = Panel::create(&view);
         let widget = Widget::new();

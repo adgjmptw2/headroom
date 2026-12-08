@@ -19,10 +19,39 @@ pub fn command_for(tray: &Path) -> String {
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
 
     const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    /// Where Task Manager's Startup tab keeps its own on/off per entry (first byte odd = turned off there).
+    const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+    /// Turned off in Task Manager's Startup tab (the Run value stays, but Windows skips it).
+    pub fn disabled_in_task_manager() -> bool {
+        let (key, name) = (wide(APPROVED), wide(super::NAME));
+        let mut buf = [0u8; 16];
+        let mut len = buf.len() as u32;
+        // SAFETY: reads one binary value into `buf`, whose size is passed.
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_BINARY,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            ) == 0
+        };
+        ok && len > 0 && buf[0] % 2 == 1
+    }
+
+    /// Forgets Task Manager's on/off for our entry (turning it on here means on).
+    pub fn clear_task_manager() {
+        let (key, name) = (wide(APPROVED), wide(super::NAME));
+        // SAFETY: deletes one value of the user's own key; missing is fine.
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -87,7 +116,7 @@ mod imp {
 pub fn is_on() -> bool {
     #[cfg(windows)]
     {
-        imp::read().is_some_and(|c| c.to_lowercase().contains("headroom-tray"))
+        imp::read().is_some_and(|c| c.to_lowercase().contains("headroom-tray")) && !imp::disabled_in_task_manager()
     }
     #[cfg(not(windows))]
     {
@@ -102,7 +131,11 @@ pub fn set(on: bool, tray: &Path) -> Result<(), String> {
         if on && !tray.is_file() {
             return Err(format!("{} 이 없음", tray.display()));
         }
-        imp::write(on.then(|| command_for(tray)).as_deref())
+        imp::write(on.then(|| command_for(tray)).as_deref())?;
+        if on {
+            imp::clear_task_manager();
+        }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
