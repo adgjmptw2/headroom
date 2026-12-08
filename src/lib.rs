@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod accuracy;
 pub mod analysis_layout;
+pub mod autostart;
 pub mod chart;
 pub mod collectors;
 pub mod config;

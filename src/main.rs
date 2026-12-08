@@ -59,6 +59,11 @@ enum Cmd {
     Config,
     /// Start the notification-area icon (headroom-tray.exe next to this program)
     Tray,
+    /// Start the icon when you log in to Windows: `on`, `off`, or nothing to see which
+    Autostart {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// How well the forecast did on windows that have already reset
     Stats {
         /// Replay stored history and score the forecasts
@@ -89,6 +94,34 @@ enum SetupCmd {
     },
 }
 
+/// Turns starting the tray at log-in on or off, or says which it is.
+fn autostart(state: Option<&str>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let tray = headroom::autostart::tray_exe(&exe);
+    match state {
+        Some(s) => {
+            headroom::autostart::set(s == "on", &tray)?;
+            println!(
+                "{}",
+                if s == "on" {
+                    "Windows에 로그인하면 트레이가 켜집니다"
+                } else {
+                    "자동 시작을 껐습니다"
+                }
+            );
+        }
+        None => println!(
+            "자동 시작: {}",
+            if headroom::autostart::is_on() {
+                "켜짐"
+            } else {
+                "꺼짐"
+            }
+        ),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
@@ -109,6 +142,7 @@ fn main() -> ExitCode {
         } => setup_claude(dir, account, apply, undo),
         Cmd::Config => show_config(),
         Cmd::Tray => start_tray(),
+        Cmd::Autostart { state } => autostart(state.as_deref()),
         Cmd::Stats {
             accuracy: _,
             days,

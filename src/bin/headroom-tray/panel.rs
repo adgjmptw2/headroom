@@ -83,6 +83,8 @@ struct State {
     refresh: bool,
     /// The analysis button was clicked; the loop opens the window.
     analysis: bool,
+    /// The tray starts at log-in (read from the Run key when the panel opens).
+    autostart: bool,
     /// When it last closed because focus moved away.
     closed_at: Option<Instant>,
     /// Being hidden right now (hiding sends WM_ACTIVATE back).
@@ -119,6 +121,7 @@ impl State {
             reading: self.reading,
             tab: self.tab,
             ui: &self.ui,
+            autostart: self.autostart,
         });
         let need = |len: i32| f64::from(len + 2 * SHADOW);
         let (work, s) = (self.screen.work, self.screen.scale);
@@ -240,6 +243,7 @@ impl Panel {
                 pressed: None,
                 refresh: false,
                 analysis: false,
+                autostart: headroom::autostart::is_on(),
                 closed_at: None,
                 hiding: false,
                 active: false,
@@ -273,8 +277,10 @@ impl Panel {
         let Some(screen) = screen_at(saved.map_or(anchor, |p| Rect::new(p.0 + w / 2, p.1 + h / 2, 1, 1))) else {
             return;
         };
+        let autostart = headroom::autostart::is_on();
         let job = with(|s| {
             s.screen = screen;
+            s.autostart = autostart;
             s.dark = dark_for(s.ui.theme);
             s.anchor = anchor;
             s.hover = None;
@@ -556,6 +562,20 @@ fn act(hwnd: HWND, hit: Hit) {
         with(|s| s.analysis = true);
         return;
     }
+    if hit == Hit::Autostart {
+        let want = !with(|s| s.autostart).unwrap_or(false);
+        let tray = std::env::current_exe().map(|e| headroom::autostart::tray_exe(&e));
+        if let Ok(t) = tray
+            && headroom::autostart::set(want, &t).is_ok()
+        {
+            with(|s| {
+                s.autostart = want;
+                s.relayout();
+            });
+            redraw(hwnd, false);
+        }
+        return;
+    }
     let job = with(|s| {
         let mut save = false;
         let mut replace = false;
@@ -606,7 +626,8 @@ fn act(hwnd: HWND, hit: Hit) {
             | Hit::Analysis
             | Hit::Entry(_)
             | Hit::Limit(_)
-            | Hit::Span(_) => {}
+            | Hit::Span(_)
+            | Hit::Autostart => {}
         }
         s.relayout();
         (save.then(|| s.ui.clone()), replace, activate)
@@ -1378,6 +1399,7 @@ pub(crate) mod tests {
                         reading: false,
                         tab,
                         ui: &ui,
+                        autostart: true,
                     });
                     let name = format!("{sname}-{tname}-{mode}");
                     let hover = Some(Hit::Refresh);

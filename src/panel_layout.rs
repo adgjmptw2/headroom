@@ -67,6 +67,8 @@ pub enum Hit {
     Limit(usize),
     /// Analysis window: how far back the chart reaches.
     Span(crate::chart::Span),
+    /// Start the tray at log-in.
+    Autostart,
 }
 
 /// Text colour roles; the window maps them to the theme.
@@ -290,6 +292,8 @@ pub struct Input<'a> {
     pub reading: bool,
     pub tab: Tab,
     pub ui: &'a UiConfig,
+    /// The tray starts at log-in.
+    pub autostart: bool,
 }
 
 /// Card width.
@@ -367,7 +371,7 @@ pub fn layout(input: &Input) -> Layout {
             PanelStyle::Terminal => terminal(&mut l, input.groups, y),
         },
         Tab::Accounts => accounts(&mut l, input.accounts, y, st),
-        Tab::Settings => settings(&mut l, input.ui, y),
+        Tab::Settings => settings(&mut l, input.ui, input.autostart, y),
     };
     let status = if input.reading {
         "읽는 중…".to_owned()
@@ -993,12 +997,12 @@ fn accounts(l: &mut Layout, rows: &[AccountRow], mut y: i32, style: PanelStyle) 
     y
 }
 
-fn settings(l: &mut Layout, ui: &UiConfig, y: i32) -> i32 {
+fn settings(l: &mut Layout, ui: &UiConfig, autostart: bool, y: i32) -> i32 {
     const ROW: i32 = 52;
     let pad = side(ui.style);
     let cw = WIDTH - 2 * pad;
     let slate = ui.style == PanelStyle::Slate;
-    let rows = if slate { 6 } else { 5 };
+    let rows = if slate { 7 } else { 6 };
     let card = Rect::new(pad, y, cw, rows * ROW + 8);
     l.items.push(Item::Panel {
         r: card,
@@ -1027,6 +1031,30 @@ fn settings(l: &mut Layout, ui: &UiConfig, y: i32) -> i32 {
         hit: Hit::Pinned,
     });
     l.hits.push((Rect::new(card.x, y, cw, ROW), Hit::Pinned));
+    y += ROW;
+    l.items.push(Item::Rule {
+        r: Rect::new(x0, y, w, 1),
+    });
+    l.items.push(text(
+        Rect::new(x0, y + 9, w - 60, 17),
+        "자동 시작",
+        Ink::Primary,
+        Font::Body,
+        Align::Left,
+    ));
+    l.items.push(text(
+        Rect::new(x0, y + 27, w - 60, 14),
+        "Windows에 로그인하면 켜집니다",
+        Ink::Tertiary,
+        Font::Small,
+        Align::Left,
+    ));
+    l.items.push(Item::Switch {
+        r: Rect::new(x0 + w - 38, y + 16, 38, 20),
+        on: autostart,
+        hit: Hit::Autostart,
+    });
+    l.hits.push((Rect::new(card.x, y, cw, ROW), Hit::Autostart));
     y += ROW;
     let mut row = |l: &mut Layout, label: &str, options: &[(&str, Hit)], now: Hit| {
         l.items.push(Item::Rule {
@@ -1398,6 +1426,7 @@ mod tests {
             reading: false,
             tab,
             ui,
+            autostart: false,
         }
     }
 
