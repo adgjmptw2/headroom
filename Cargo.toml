@@ -42,3 +42,9 @@ tray-icon = "0.28"
 [build-dependencies]
 resvg = { version = "0.45", default-features = false }
 embed-manifest = "1.5.1"
+
+[profile.release]
+# smaller programs for the release: link-time optimisation, no debug symbols
+lto = true
+codegen-units = 1
+strip = true
