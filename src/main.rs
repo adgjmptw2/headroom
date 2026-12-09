@@ -561,7 +561,10 @@ fn statusline() {
             None => {}
         }
         if !samples.is_empty() {
-            let _ = l.record(&samples);
+            // a session still showing an older 5-hour window is dropped; a weekly reading after a limit reset is kept
+            let (trusted, moved) = collectors::claude::generation(&mut l.state, &l.latest, &mut samples, now);
+            changed |= moved;
+            let _ = l.record_trusting(&samples, &trusted);
         }
         let due = l.state.bg_scan_started.is_none_or(|t| now - t >= BG_SCAN_EVERY_MS);
         if due {
