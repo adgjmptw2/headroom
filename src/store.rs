@@ -94,6 +94,13 @@ pub struct FileStamp {
     pub login: Option<Login>,
 }
 
+/// A Claude 5-hour window as the status line reported it: its reset time (epoch s), and when it was first seen (ms).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Generation {
+    pub five_hour_reset: i64,
+    pub since: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     /// Newest Codex log event already read, per account id (epoch ms).
@@ -135,6 +142,11 @@ pub struct State {
     /// `.claude.json` per Claude folder id, so the status line reads it again only when it changed.
     #[serde(default)]
     pub claude_json: BTreeMap<String, FileStamp>,
+    /// The newest Claude 5-hour window seen per login (`claude|<login id>`) and when it was first seen. A status line
+    /// with an older one comes from a session that has not asked since; a weekly reading with the newest one is current
+    /// even when it is lower than one read before that window began (a limit reset lowers the week's use).
+    #[serde(default)]
+    pub claude_generation: BTreeMap<String, Generation>,
     /// Fields a newer version wrote: kept and written back, so running an older version next to it loses nothing.
     #[serde(flatten)]
     pub other: BTreeMap<String, serde_json::Value>,
@@ -316,6 +328,12 @@ impl Store {
 impl Locked<'_> {
     /// Appends new readings to the day files and moves `latest` forward. Returns how many were written.
     pub fn record(&mut self, samples: &[Sample]) -> io::Result<usize> {
+        self.record_trusting(samples, &[])
+    }
+
+    /// `record`, with readings under `trusted` keys taken even when lower inside their window (see
+    /// `collectors::claude::generation`: a weekly reading from after a limit reset).
+    pub fn record_trusting(&mut self, samples: &[Sample], trusted: &[String]) -> io::Result<usize> {
         let mut by_day: BTreeMap<String, String> = BTreeMap::new();
         let mut written = 0;
         for s in samples.iter().filter(|s| s.sane()) {
@@ -327,12 +345,14 @@ impl Locked<'_> {
                 }
                 // Within one window a Claude status line's use only goes up: a newer reading that is lower is an
                 // older value another Claude Code window is still showing. Other tools report real decreases (a
-                // rate-limited meter read as 100 % recovers); older readings arriving late stay history.
+                // rate-limited meter read as 100 % recovers); older readings arriving late stay history. A limit
+                // reset is a real decrease too: the caller says which readings come from after one.
                 if s.source == "statusline"
                     && s.t >= prev.t
                     && prev.resets_at.is_some()
                     && prev.resets_at == s.resets_at
                     && s.used_percent + 0.5 < prev.used_percent
+                    && !trusted.contains(&key)
                 {
                     continue;
                 }

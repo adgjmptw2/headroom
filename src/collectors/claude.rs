@@ -10,7 +10,60 @@ use serde_json::Value;
 
 use crate::identity::{self, Login};
 use crate::model::{FIVE_HOUR, Sample, Vendor, WEEKLY, percent};
-use crate::store::{FileStamp, Latest, State};
+use crate::store::{FileStamp, Generation, Latest, State};
+
+/// One window's reset time can differ by this much between readings (Claude rounds it).
+const JITTER_S: i64 = 60;
+
+/// Sorts one status line's readings (already given their login) by the 5-hour window they came with:
+/// - an older window than the newest seen for that login: a session that has not asked since a new window began
+///   (or since a limit reset) is still showing what it saw — all its readings are dropped;
+/// - the newest window: its weekly reading is current, so it may be lower than a weekly reading taken before that
+///   window began (a limit reset lowers the week's use; the week's reset time stays). Those keys are returned for
+///   `Locked::record_trusting`.
+///
+/// Without a 5-hour reading nothing changes. The second value says whether the state changed.
+pub fn generation(state: &mut State, latest: &Latest, samples: &mut Vec<Sample>, now: i64) -> (Vec<String>, bool) {
+    let Some((login, reset)) = samples
+        .iter()
+        .find(|s| s.window == FIVE_HOUR)
+        .and_then(|s| s.resets_at.map(|r| (s.account.clone(), r)))
+    else {
+        return (Vec::new(), false);
+    };
+    let key = format!("claude|{login}");
+    // Before this was kept, the newest window is the last 5-hour reading's (when it began is not known: from now on).
+    let known = state.claude_generation.get(&key).cloned().or_else(|| {
+        let five = latest.samples.get(&format!("claude|{login}||{FIVE_HOUR}"))?;
+        Some(Generation {
+            five_hour_reset: five.resets_at?,
+            since: now,
+        })
+    });
+    let mut changed = false;
+    let current = match known {
+        Some(g) if reset < g.five_hour_reset - JITTER_S => {
+            samples.clear();
+            return (Vec::new(), false);
+        }
+        Some(g) if reset <= g.five_hour_reset + JITTER_S => g,
+        // a newer window (or the first one seen): it begins now for everything read before
+        _ => Generation {
+            five_hour_reset: reset,
+            since: now,
+        },
+    };
+    if state.claude_generation.get(&key) != Some(&current) {
+        state.claude_generation.insert(key, current.clone());
+        changed = true;
+    }
+    let trusted = samples
+        .iter()
+        .filter(|s| s.window == WEEKLY && latest.samples.get(&s.key()).is_some_and(|p| p.t < current.since))
+        .map(Sample::key)
+        .collect();
+    (trusted, changed)
+}
 
 /// Whose readings these are, when not `current`'s (the login the folder says now): a Claude Code session that has not
 /// asked anything since `/login` still shows the limits of the account it had. Its reset times tell — but Claude
@@ -251,5 +304,89 @@ mod tests {
         assert!(parse_statusline(br#"{"model":{"id":"x"}}"#, "a", 0).is_empty());
         assert!(parse_statusline(br#"{"rate_limits":{"seven_day":{"used_percentage":5}}}"#, "a", 0).len() == 1);
         assert!(parse_statusline(b"not json", "a", 0).is_empty());
+    }
+
+    /// One status line (5-hour use and reset, weekly use) for login `id:a`, recorded as `statusline()` does.
+    fn feed(l: &mut crate::store::Locked, t: i64, five: f64, five_reset: i64, week: f64) -> usize {
+        const WEEK_RESET: i64 = 1_797_100_000;
+        let input = format!(
+            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{five},"resets_at":{five_reset}}},"seven_day":{{"used_percentage":{week},"resets_at":{WEEK_RESET}}}}}}}"#
+        );
+        let mut s = parse_statusline(input.as_bytes(), "id:a", t);
+        let (trusted, _) = generation(&mut l.state, &l.latest, &mut s, t);
+        l.record_trusting(&s, &trusted).unwrap()
+    }
+
+    fn now_pct(l: &crate::store::Locked, window: &str) -> f64 {
+        l.latest.samples[&format!("claude|id:a||{window}")].used_percent
+    }
+
+    #[test]
+    fn a_limit_reset_lowers_the_week_and_sessions_from_before_it_are_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::new(tmp.path().to_path_buf());
+        let mut l = store.lock().unwrap();
+        let (old, new) = (1_796_814_000, 1_796_820_000);
+        let t0 = 1_796_800_000_000;
+        assert_eq!(feed(&mut l, t0, 96.0, old, 89.0), 2);
+        // the reset: a new 5-hour window, and the week's use lower inside the same week
+        assert_eq!(feed(&mut l, t0 + 60_000, 0.0, new, 6.0), 2);
+        assert_eq!((now_pct(&l, FIVE_HOUR), now_pct(&l, WEEKLY)), (0.0, 6.0));
+        // a session that has not asked since still shows the numbers from before: all dropped
+        assert_eq!(feed(&mut l, t0 + 120_000, 68.0, old, 89.0), 0);
+        assert_eq!((now_pct(&l, FIVE_HOUR), now_pct(&l, WEEKLY)), (0.0, 6.0));
+        // inside the new window use only goes up again: a lower value is another session's older one
+        assert_eq!(feed(&mut l, t0 + 180_000, 5.0, new, 8.0), 2);
+        assert_eq!(feed(&mut l, t0 + 240_000, 3.0, new, 7.0), 0);
+        assert_eq!((now_pct(&l, FIVE_HOUR), now_pct(&l, WEEKLY)), (5.0, 8.0));
+        // a 5-hour reset time a few seconds off is the same window
+        assert_eq!(feed(&mut l, t0 + 300_000, 6.0, new + 2, 9.0), 2);
+        assert_eq!(l.state.claude_generation["claude|id:a"].five_hour_reset, new);
+    }
+
+    #[test]
+    fn a_week_stuck_before_this_was_kept_comes_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::new(tmp.path().to_path_buf());
+        let mut l = store.lock().unwrap();
+        let (old, new) = (1_796_814_000, 1_796_820_000);
+        let t0 = 1_796_800_000_000;
+        // what an older version kept: 89 % for the week from before the reset, then the new 5-hour window only
+        let line = |t, five, reset, week: Option<f64>| {
+            let mut s = parse_statusline(
+                format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{five},"resets_at":{reset}}}}}}}"#)
+                    .as_bytes(),
+                "id:a",
+                t,
+            );
+            if let Some(w) = week {
+                s.push(Sample {
+                    window: WEEKLY.into(),
+                    used_percent: w,
+                    resets_at: Some(1_797_100_000),
+                    ..s[0].clone()
+                });
+            }
+            s
+        };
+        l.record(&line(t0, 96.0, old, Some(89.0))).unwrap();
+        l.record(&line(t0 + 60_000, 2.0, new, Some(6.0))).unwrap();
+        assert_eq!(now_pct(&l, WEEKLY), 89.0, "the old rule dropped the lower week");
+        assert!(l.state.claude_generation.is_empty());
+        // the next status line frees it
+        assert_eq!(feed(&mut l, t0 + 3_600_000, 40.0, new, 8.0), 2);
+        assert_eq!(now_pct(&l, WEEKLY), 8.0);
+    }
+
+    #[test]
+    fn without_a_five_hour_reading_nothing_changes() {
+        let mut state = State::default();
+        let mut s = parse_statusline(
+            br#"{"rate_limits":{"seven_day":{"used_percentage":5,"resets_at":9}}}"#,
+            "a",
+            1,
+        );
+        let (trusted, changed) = generation(&mut state, &Latest::default(), &mut s, 1);
+        assert!(trusted.is_empty() && !changed && s.len() == 1);
     }
 }
