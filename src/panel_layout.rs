@@ -245,6 +245,11 @@ pub enum Item {
         used: Option<f64>,
         ink: Ink,
     },
+    /// A small thin ring in the accent colour: how much of a limit window has passed (0–1), as on a clock.
+    Clock {
+        r: Rect,
+        elapsed: f64,
+    },
 }
 
 impl Item {
@@ -269,6 +274,7 @@ impl Item {
             | Item::Action { r, .. }
             | Item::Swatch { r, .. }
             | Item::Meter { r, .. }
+            | Item::Clock { r, .. }
             | Item::Rule { r } => *r,
         }
     }
@@ -544,97 +550,152 @@ fn nothing_yet(l: &mut Layout, pad: i32, y: i32) -> i32 {
     y + 20
 }
 
-/// Slate: a card per tool with its logo, then its windows two to a line: label and percent, a bar, the reset time
-/// and the time left.
+/// The heading over a tool's cards in the slate style.
+fn vendor_heading(vendor: Vendor) -> &'static str {
+    match vendor {
+        Vendor::Claude => "Claude",
+        Vendor::Codex => "GPT",
+        Vendor::Agy => "Antigravity",
+        Vendor::OpenCode => "OpenCode",
+    }
+}
+
+/// The name on an account's card: the account's own (the heading above already names the tool). agy's cards with
+/// readings are its model groups, so they keep their titles.
+fn card_name(g: &PanelGroup) -> &str {
+    if (g.vendor == Vendor::Agy && !g.rows.is_empty()) || g.account.is_empty() {
+        &g.title
+    } else {
+        &g.account
+    }
+}
+
+/// Slate: each tool's logo and name, then a card per account on one line: its name and the age of the reading on
+/// the left, then its windows side by side (5 hours, the week; a third goes under them), each with its label, the
+/// percent in the level's colour, a straight bar, and a small ring of how much of the window has passed with the time
+/// left.
 fn slate(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i32 {
-    const LINE: i32 = 56;
+    const NAME_W: i32 = 88;
+    const CELL_H: i32 = 50;
+    const GAP: i32 = 12;
     if groups.is_empty() {
         return nothing_yet(l, 12, y);
     }
-    for (i, g) in groups.iter().enumerate() {
-        if i > 0 {
-            y += 8;
+    let card_x = 12;
+    let card_w = WIDTH - 24;
+    let x0 = card_x + 12;
+    let wx = x0 + NAME_W + GAP;
+    let ww = card_x + card_w - 12 - wx;
+    let cw = (ww - GAP) / 2;
+    let mut heading = None;
+    let mut bottom = y;
+    for g in groups {
+        if heading != Some(g.vendor) {
+            if heading.is_some() {
+                y += 6;
+            }
+            heading = Some(g.vendor);
+            l.items.push(Item::Logo {
+                r: Rect::new(16, y + 2, 18, 18),
+                vendor: g.vendor,
+                mono: false,
+            });
+            l.items.push(text(
+                Rect::new(42, y, WIDTH - 42 - 16, 22),
+                vendor_heading(g.vendor),
+                Ink::Primary,
+                Font::Heading,
+                Align::Left,
+            ));
+            y += 22 + 6;
         }
+        let stale = !g.live && !g.age.is_empty() && !g.rows.is_empty();
         let lines = g.rows.len().div_ceil(2) as i32;
+        // with nothing to show, why goes under the name, the card's full width (a setup hint is long)
+        let note_y = if g.age.is_empty() { 22 } else { 40 };
         let body = if g.rows.is_empty() {
-            34
+            note_y + 34
         } else {
-            lines * LINE + (lines - 1) * 10
+            lines * CELL_H + (lines - 1) * 10
         };
-        let card = Rect::new(12, y, WIDTH - 24, 12 + 18 + 12 + body + 14);
+        let left = 20 + 16 + if stale { 22 } else { 0 };
+        let card = Rect::new(card_x, y, card_w, body.max(left) + 24);
         l.items.push(Item::Panel {
             r: card,
             surface: Surface::Card,
         });
-        let (x0, y0, iw) = (card.x + 14, card.y + 12, card.w - 28);
-        l.items.push(Item::Logo {
-            r: Rect::new(x0, y0, 18, 18),
-            vendor: g.vendor,
-            mono: false,
-        });
+        let top = card.y + 12;
         l.items.push(text(
-            Rect::new(x0 + 26, y0 - 1, iw - 26 - 90, 20),
-            &g.title,
+            Rect::new(x0, top, NAME_W, 20),
+            card_name(g),
             Ink::Primary,
-            Font::Heading,
+            Font::Body,
             Align::Left,
         ));
         l.items.push(text(
-            Rect::new(x0 + iw - 90, y0 - 1, 90, 20),
+            Rect::new(x0, top + 20, NAME_W, 16),
             &g.age,
             Ink::Tertiary,
             Font::Small,
-            Align::Right,
+            Align::Left,
         ));
-        let top = y0 + 18 + 12;
+        if stale {
+            l.items.push(Item::Pill {
+                r: Rect::new(x0, top + 40, 48, 18),
+                text: "오래됨".into(),
+                ink: Ink::Level(Level::Warn),
+            });
+        }
         if g.rows.is_empty() {
             l.items.push(Item::Wrapped {
-                r: Rect::new(x0, top, iw, 34),
+                r: Rect::new(x0, top + note_y, card_w - 24, 34),
                 text: g.note.clone().unwrap_or_default(),
             });
         }
-        let cw = (iw - 16) / 2;
         for (j, row) in g.rows.iter().enumerate() {
-            let cx = x0 + (j as i32 % 2) * (cw + 16);
-            let cy = top + (j as i32 / 2) * (LINE + 10);
+            let cx = wx + (j as i32 % 2) * (cw + GAP);
+            let cy = top + (j as i32 / 2) * (CELL_H + 10);
             l.items.push(text(
-                Rect::new(cx, cy, 60, 24),
+                Rect::new(cx, cy, 44, 22),
                 row.label,
                 Ink::Secondary,
                 Font::Small,
                 Align::Left,
             ));
             l.items.push(text(
-                Rect::new(cx + 60, cy, cw - 60, 24),
+                Rect::new(cx + 44, cy, cw - 44, 22),
                 &pct(row),
-                Ink::Primary,
-                Font::Hero,
+                Ink::Level(row.level),
+                Font::Heading,
                 Align::Right,
             ));
             l.items.push(Item::Bar {
-                r: Rect::new(cx, cy + 30, cw, 6),
+                r: Rect::new(cx, cy + 26, cw, 6),
                 used: row.used,
                 level: row.level,
                 style: bars,
             });
+            let tx = if let Some(elapsed) = row.elapsed {
+                l.items.push(Item::Clock {
+                    r: Rect::new(cx, cy + 37, 12, 12),
+                    elapsed,
+                });
+                cx + 17
+            } else {
+                cx
+            };
             l.items.push(text(
-                Rect::new(cx, cy + 42, cw - 46, 14),
-                &row.note,
+                Rect::new(tx, cy + 35, cx + cw - tx, 16),
+                left_or_note(row),
                 Ink::Tertiary,
                 Font::Small,
                 Align::Left,
             ));
-            l.items.push(text(
-                Rect::new(cx + cw - 46, cy + 42, 46, 14),
-                &row.countdown,
-                Ink::Secondary,
-                Font::Small,
-                Align::Right,
-            ));
         }
-        y = card.bottom();
+        bottom = card.bottom();
+        y = bottom + 8;
     }
-    y
+    bottom
 }
 
 /// Rings: a tile per tool, two to a line, with its logo, name and age, then one ring per window side by side (the
@@ -1495,6 +1556,7 @@ mod tests {
                 Level::Ok
             },
             note: note.into(),
+            elapsed: (!countdown.is_empty()).then_some(0.5),
             countdown: countdown.into(),
         }
     }
@@ -1508,6 +1570,7 @@ mod tests {
         PanelGroup {
             vendor: Vendor::Claude,
             title: title.into(),
+            account: title.rsplit(" · ").next().unwrap_or(title).into(),
             live: true,
             age: "방금".into(),
             rows: all.into_iter().take(rows).collect(),
@@ -1556,6 +1619,7 @@ mod tests {
                 level: Level::Ok,
                 note: "초기화됨".into(),
                 countdown: String::new(),
+                elapsed: None,
             };
         }
         gs
@@ -1576,7 +1640,13 @@ mod tests {
                 assert_eq!(l.hit(WIDTH - side(style) - 6, 24), Some(Hit::Close), "{style:?}");
                 assert!(l.drag.contains(40, 20), "{style:?}");
                 let logos = l.items.iter().filter(|i| matches!(i, Item::Logo { .. })).count();
-                assert_eq!(logos, n, "{style:?} {n}");
+                // slate names each tool once, over its accounts' cards (these are all Claude)
+                let want = if style == PanelStyle::Slate {
+                    usize::from(n > 0)
+                } else {
+                    n
+                };
+                assert_eq!(logos, want, "{style:?} {n}");
                 // nothing shows a dash for a reset window
                 for item in &l.items {
                     if let Item::Text { text, .. } | Item::DotText { text, .. } = item {
@@ -1585,6 +1655,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slate_puts_an_account_on_one_line_under_its_tool() {
+        let ui = UiConfig::default();
+        let mut gs = vec![group("Claude · default", 2), group("Claude · work", 2), group("GPT", 2)];
+        gs[2].vendor = Vendor::Codex;
+        gs[2].account = "업무".into();
+        gs[1].live = false;
+        let l = layout(&input(&gs, Tab::Usage, &ui));
+        inside(&l, WIDTH);
+        let texts: Vec<(&str, Rect, Ink)> = l
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, r, ink, .. } => Some((text.as_str(), *r, *ink)),
+                _ => None,
+            })
+            .collect();
+        let find = |s: &str| {
+            texts
+                .iter()
+                .find(|(t, ..)| *t == s)
+                .unwrap_or_else(|| panic!("no {s}: {texts:?}"))
+        };
+        // one heading per tool, the account's own name on its card
+        assert_eq!(texts.iter().filter(|(t, ..)| *t == "Claude").count(), 1);
+        assert_eq!(texts.iter().filter(|(t, ..)| *t == "GPT").count(), 1);
+        find("업무");
+        let (_, name, _) = find("default");
+        assert!(find("work").1.y > name.y);
+        // 5 hours and the week side by side, right of the name, the percent in the level's colour
+        let pcts: Vec<&(&str, Rect, Ink)> = texts.iter().filter(|(t, ..)| *t == "78%" || *t == "49%").collect();
+        assert_eq!(pcts.len(), 6);
+        assert_eq!(pcts[0].1.y, pcts[1].1.y, "same line");
+        assert!(pcts[0].1.x > name.right() && pcts[1].1.x > pcts[0].1.x);
+        assert_eq!(pcts[0].2, Ink::Level(Level::Warn));
+        assert_eq!(pcts[1].2, Ink::Level(Level::Ok));
+        // a straight bar and a time ring per window; only the old reading is marked
+        let solid = UiConfig {
+            bars: BarStyle::Solid,
+            ..UiConfig::default()
+        };
+        let l2 = layout(&input(&gs, Tab::Usage, &solid));
+        let bars = l2
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Item::Bar {
+                        style: BarStyle::Solid,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let clocks = l2.items.iter().filter(|i| matches!(i, Item::Clock { .. })).count();
+        assert_eq!((bars, clocks), (6, 6));
+        let stale = l
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Pill { text, .. } if text == "오래됨"))
+            .count();
+        assert_eq!(stale, 1);
+    }
+
+    #[test]
+    fn slate_names_an_empty_card_by_its_account_and_gives_the_note_the_full_width() {
+        let mut empty = group("Gemini", 0);
+        empty.vendor = Vendor::Agy;
+        empty.account = "work".into();
+        empty.age = String::new();
+        empty.note = Some("아직 조회 안 함".into());
+        let mut models = group("Gemini", 2);
+        models.vendor = Vendor::Agy;
+        models.account = "work".into();
+        let ui = UiConfig::default();
+        let l = layout(&input(std::slice::from_ref(&empty), Tab::Usage, &ui));
+        inside(&l, WIDTH);
+        let has = |l: &Layout, s: &str| {
+            l.items
+                .iter()
+                .any(|i| matches!(i, Item::Text { text, .. } if text == s))
+        };
+        assert!(has(&l, "work"), "the account, not the tool's fallback title");
+        let note = l.items.iter().find_map(|i| match i {
+            Item::Wrapped { r, .. } => Some(*r),
+            _ => None,
+        });
+        assert_eq!(note.map(|r| r.w), Some(WIDTH - 48));
+        let l = layout(&input(std::slice::from_ref(&models), Tab::Usage, &ui));
+        assert!(
+            has(&l, "Gemini") && !has(&l, "work"),
+            "agy cards with readings are model groups"
+        );
     }
 
     #[test]

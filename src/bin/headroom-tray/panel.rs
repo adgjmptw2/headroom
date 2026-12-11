@@ -1444,6 +1444,8 @@ pub(crate) mod tests {
                 Some(_) => Level::Ok,
             },
             note: note.into(),
+            // a ring part way round when there is time left
+            elapsed: (!countdown.is_empty()).then_some(0.4),
             countdown: countdown.into(),
         }
     }
@@ -1452,6 +1454,11 @@ pub(crate) mod tests {
         let g = |vendor, title: &str, age: &str, live, rows| PanelGroup {
             vendor,
             title: title.into(),
+            account: if vendor == Vendor::Claude {
+                "default".into()
+            } else {
+                "업무".into()
+            },
             live,
             age: age.into(),
             rows,
