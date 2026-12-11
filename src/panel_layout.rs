@@ -571,121 +571,118 @@ fn card_name(g: &PanelGroup) -> &str {
 }
 
 /// Slate: each tool's logo and name, then a card per account on one line: its name and the age of the reading on
-/// the left, then its windows side by side (5 hours, the week; a third goes under them), each with its label, the
-/// percent in the level's colour, a straight bar, and a small ring of how much of the window has passed with the time
-/// left.
+/// the left, then its windows side by side (5 hours and the week; OpenCode's three narrower, still on one line), each
+/// with its label, the percent in the level's colour, a straight bar, and a small ring of how much of the window has
+/// passed with the time left.
 fn slate(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i32 {
-    const NAME_W: i32 = 88;
-    const CELL_H: i32 = 50;
-    const GAP: i32 = 12;
+    // inside a card: 12 at the sides, 10 above and below
+    const SIDE: i32 = 12;
+    const PAD: i32 = 10;
+    const CELL_H: i32 = 46;
+    const HEADING_H: i32 = 20;
     if groups.is_empty() {
         return nothing_yet(l, 12, y);
     }
     let card_x = 12;
     let card_w = WIDTH - 24;
-    let x0 = card_x + 12;
-    let wx = x0 + NAME_W + GAP;
-    let ww = card_x + card_w - 12 - wx;
-    let cw = (ww - GAP) / 2;
+    let x0 = card_x + SIDE;
     let mut heading = None;
     let mut bottom = y;
     for g in groups {
         if heading != Some(g.vendor) {
             if heading.is_some() {
-                y += 6;
+                y += 4;
             }
             heading = Some(g.vendor);
             l.items.push(Item::Logo {
-                r: Rect::new(16, y + 2, 18, 18),
+                r: Rect::new(16, y + 1, 18, 18),
                 vendor: g.vendor,
                 mono: false,
             });
             l.items.push(text(
-                Rect::new(42, y, WIDTH - 42 - 16, 22),
+                Rect::new(42, y, WIDTH - 42 - 16, HEADING_H),
                 vendor_heading(g.vendor),
                 Ink::Primary,
                 Font::Heading,
                 Align::Left,
             ));
-            y += 22 + 6;
+            y += HEADING_H + 4;
         }
-        let stale = !g.live && !g.age.is_empty() && !g.rows.is_empty();
-        let lines = g.rows.len().div_ceil(2) as i32;
+        // two windows to a line; three (OpenCode) also fit one, with a narrower name and narrower windows
+        let three = g.rows.len() == 3;
+        let (per, name_w, gap, label_w) = if three { (3, 64, 8, 32) } else { (2, 88, 12, 44) };
+        let wx = x0 + name_w + if three { 10 } else { 12 };
+        let ww = card_x + card_w - SIDE - wx;
+        let cw = (ww - (per - 1) * gap) / per;
+        let lines = g.rows.len().div_ceil(per as usize) as i32;
         // with nothing to show, why goes under the name, the card's full width (a setup hint is long)
-        let note_y = if g.age.is_empty() { 22 } else { 40 };
+        let note_y = if g.age.is_empty() { 20 } else { 38 };
         let body = if g.rows.is_empty() {
             note_y + 34
         } else {
-            lines * CELL_H + (lines - 1) * 10
+            lines * CELL_H + (lines - 1) * 8
         };
-        let left = 20 + 16 + if stale { 22 } else { 0 };
-        let card = Rect::new(card_x, y, card_w, body.max(left) + 24);
+        let card = Rect::new(card_x, y, card_w, body.max(36) + 2 * PAD);
         l.items.push(Item::Panel {
             r: card,
             surface: Surface::Card,
         });
-        let top = card.y + 12;
+        let top = card.y + PAD;
         l.items.push(text(
-            Rect::new(x0, top, NAME_W, 20),
+            Rect::new(x0, top, name_w, 20),
             card_name(g),
             Ink::Primary,
             Font::Body,
             Align::Left,
         ));
         l.items.push(text(
-            Rect::new(x0, top + 20, NAME_W, 16),
+            Rect::new(x0, top + 20, name_w, 16),
             &g.age,
             Ink::Tertiary,
             Font::Small,
             Align::Left,
         ));
-        if stale {
-            l.items.push(Item::Pill {
-                r: Rect::new(x0, top + 40, 48, 18),
-                text: "오래됨".into(),
-                ink: Ink::Level(Level::Warn),
-            });
-        }
         if g.rows.is_empty() {
             l.items.push(Item::Wrapped {
-                r: Rect::new(x0, top + note_y, card_w - 24, 34),
+                r: Rect::new(x0, top + note_y, card_w - 2 * SIDE, 34),
                 text: g.note.clone().unwrap_or_default(),
             });
         }
         for (j, row) in g.rows.iter().enumerate() {
-            let cx = wx + (j as i32 % 2) * (cw + GAP);
-            let cy = top + (j as i32 / 2) * (CELL_H + 10);
+            let j = j as i32;
+            let cx = wx + (j % per) * (cw + gap);
+            let cy = top + (j / per) * (CELL_H + 8);
             l.items.push(text(
-                Rect::new(cx, cy, 44, 22),
+                Rect::new(cx, cy, label_w, 20),
                 row.label,
                 Ink::Secondary,
                 Font::Small,
                 Align::Left,
             ));
             l.items.push(text(
-                Rect::new(cx + 44, cy, cw - 44, 22),
+                Rect::new(cx + label_w, cy, cw - label_w, 20),
                 &pct(row),
                 Ink::Level(row.level),
                 Font::Heading,
                 Align::Right,
             ));
             l.items.push(Item::Bar {
-                r: Rect::new(cx, cy + 26, cw, 6),
+                r: Rect::new(cx, cy + 22, cw, 6),
                 used: row.used,
                 level: row.level,
                 style: bars,
             });
             let tx = if let Some(elapsed) = row.elapsed {
                 l.items.push(Item::Clock {
-                    r: Rect::new(cx, cy + 37, 12, 12),
+                    r: Rect::new(cx, cy + 32, 12, 12),
                     elapsed,
                 });
-                cx + 17
+                cx + 16
             } else {
                 cx
             };
             l.items.push(text(
-                Rect::new(tx, cy + 35, cx + cw - tx, 16),
+                Rect::new(tx, cy + 30, cx + cw - tx, 16),
                 left_or_note(row),
                 Ink::Tertiary,
                 Font::Small,
@@ -693,7 +690,7 @@ fn slate(l: &mut Layout, groups: &[PanelGroup], mut y: i32, bars: BarStyle) -> i
             ));
         }
         bottom = card.bottom();
-        y = bottom + 8;
+        y = bottom + 6;
     }
     bottom
 }
@@ -1719,7 +1716,43 @@ mod tests {
             .iter()
             .filter(|i| matches!(i, Item::Pill { text, .. } if text == "오래됨"))
             .count();
-        assert_eq!(stale, 1);
+        assert_eq!(stale, 0, "the age says it; no badge");
+    }
+
+    #[test]
+    fn slate_puts_three_windows_on_one_line_too() {
+        let ui = UiConfig::default();
+        let mut g = group("OpenCode", 3);
+        g.vendor = Vendor::OpenCode;
+        let l = layout(&input(std::slice::from_ref(&g), Tab::Usage, &ui));
+        inside(&l, WIDTH);
+        let pcts: Vec<Rect> = l
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, r, .. } if text.ends_with('%') => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pcts.len(), 3);
+        assert!(pcts.iter().all(|r| r.y == pcts[0].y), "{pcts:?}");
+        assert!(pcts[0].right() <= pcts[1].x && pcts[1].right() <= pcts[2].x);
+        // "100%" in the heading face is 36 px wide
+        assert!(pcts.iter().all(|r| r.w >= 36), "{pcts:?}");
+        let cards = l
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Item::Panel {
+                        surface: Surface::Card,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(cards, 1);
     }
 
     #[test]

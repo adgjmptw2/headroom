@@ -1496,6 +1496,21 @@ pub(crate) mod tests {
                     row("주간", Some(38.0), "12/13 17:22 초기화", "6d 0h"),
                 ],
             ),
+            g(
+                Vendor::OpenCode,
+                "OpenCode",
+                "방금",
+                true,
+                vec![
+                    row("5시간", Some(12.0), "19:05 초기화", "1h 3m"),
+                    row("주간", Some(33.0), "12/15 09:00 초기화", "3d 2h"),
+                    // a month's ring is not drawn (its length is not known)
+                    PanelRow {
+                        elapsed: None,
+                        ..row("월간", Some(100.0), "01/05 19:04 초기화", "24d 5h")
+                    },
+                ],
+            ),
         ]
     }
 
