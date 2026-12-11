@@ -1444,6 +1444,8 @@ pub(crate) mod tests {
                 Some(_) => Level::Ok,
             },
             note: note.into(),
+            // a ring part way round when there is time left
+            elapsed: (!countdown.is_empty()).then_some(0.4),
             countdown: countdown.into(),
         }
     }
@@ -1452,6 +1454,11 @@ pub(crate) mod tests {
         let g = |vendor, title: &str, age: &str, live, rows| PanelGroup {
             vendor,
             title: title.into(),
+            account: if vendor == Vendor::Claude {
+                "default".into()
+            } else {
+                "업무".into()
+            },
             live,
             age: age.into(),
             rows,
@@ -1487,6 +1494,21 @@ pub(crate) mod tests {
                 vec![
                     row("5시간", Some(0.0), "초기화됨", ""),
                     row("주간", Some(38.0), "12/13 17:22 초기화", "6d 0h"),
+                ],
+            ),
+            g(
+                Vendor::OpenCode,
+                "OpenCode",
+                "방금",
+                true,
+                vec![
+                    row("5시간", Some(12.0), "19:05 초기화", "1h 3m"),
+                    row("주간", Some(33.0), "12/15 09:00 초기화", "3d 2h"),
+                    // a month's ring is not drawn (its length is not known)
+                    PanelRow {
+                        elapsed: None,
+                        ..row("월간", Some(100.0), "01/05 19:04 초기화", "24d 5h")
+                    },
                 ],
             ),
         ]

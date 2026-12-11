@@ -670,6 +670,19 @@ pub fn shape(c: &mut Canvas, item: &Item, t: &Theme, bx: impl Fn(&Rect) -> Box2,
             c.disc((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0, b.w().min(b.h()) / 2.0, colour);
         }
         Item::Rule { r } => c.round(bx(r), 0.0, t.rule, 1.0),
+        Item::Clock { r, elapsed } => {
+            let b = bx(r);
+            let sw = 2.5 * s;
+            let rad = b.w() / 2.0 - sw / 2.0 - 0.5 * s;
+            c.ring(
+                ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0),
+                rad,
+                sw,
+                Some(elapsed.clamp(0.0, 1.0)),
+                t.accent,
+                t.track,
+            );
+        }
         _ => {}
     }
 }

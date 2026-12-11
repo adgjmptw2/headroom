@@ -41,6 +41,8 @@ pub struct PanelRow {
     pub note: String,
     /// Time left until the reset: `20m`, `2h 41m`, `4d 13h`; empty when unknown or passed.
     pub countdown: String,
+    /// How much of the window has passed, 0–1; `None` when its reset time is unknown or passed.
+    pub elapsed: Option<f64>,
 }
 
 /// One tool in the panel (one account, one model group).
@@ -48,6 +50,8 @@ pub struct PanelRow {
 pub struct PanelGroup {
     pub vendor: Vendor,
     pub title: String,
+    /// The account's name (the user's name for it, else its label or folder name).
+    pub account: String,
     /// The newest reading is recent enough to trust as "now".
     pub live: bool,
     /// Age of the newest reading (`방금`, `1시간 전`); empty with no reading.
@@ -267,6 +271,7 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
                 let g = PanelGroup {
                     vendor: v.vendor,
                     title: line::tool_label(v.vendor, raw),
+                    account: v.name.clone(),
                     live: false,
                     age: String::new(),
                     rows: Vec::new(),
@@ -284,6 +289,7 @@ fn groups(v: &AccountView, many: bool, now_ms: i64) -> Vec<PanelGroup> {
         return vec![PanelGroup {
             vendor: v.vendor,
             title: format!("{}{suffix}", line::tool_label(v.vendor, "")),
+            account: v.name.clone(),
             live: false,
             age: String::new(),
             rows: Vec::new(),
@@ -326,6 +332,7 @@ fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
             level: Level::Ok,
             note: "초기화됨".to_owned(),
             countdown: String::new(),
+            elapsed: None,
         };
     }
     PanelRow {
@@ -337,7 +344,23 @@ fn panel_row(w: &WindowView, now_ms: i64) -> PanelRow {
             .map(|r| format!("{} 초기화", time::local_short(r, now_ms)))
             .unwrap_or_default(),
         countdown: w.resets_at_s.map(|r| countdown(r, now_ms)).unwrap_or_default(),
+        elapsed: w.resets_at_s.and_then(|r| elapsed(&w.window, r, now_ms)),
     }
+}
+
+/// How much of a 5-hour or weekly window ending at `resets_at_s` has passed, 0–1; `None` once it ended, and for other
+/// windows (a month's length is not known from its end alone).
+pub fn elapsed(window: &str, resets_at_s: i64, now_ms: i64) -> Option<f64> {
+    let len_s: i64 = match window {
+        FIVE_HOUR => 5 * 3600,
+        WEEKLY => 7 * 86_400,
+        _ => return None,
+    };
+    let left_ms = resets_at_s * 1000 - now_ms;
+    if left_ms <= 0 {
+        return None;
+    }
+    Some((1.0 - left_ms as f64 / (len_s * 1000) as f64).clamp(0.0, 1.0))
 }
 
 fn worse(a: Level, b: Level) -> Level {
@@ -440,6 +463,22 @@ mod tests {
             active: true,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn elapsed_is_the_share_of_a_five_hour_or_weekly_window_gone() {
+        let reset = 1_796_627_400_i64;
+        let at = |left_s: i64| (reset - left_s) * 1000;
+        assert_eq!(elapsed(FIVE_HOUR, reset, at(5 * 3600)), Some(0.0));
+        assert_eq!(elapsed(FIVE_HOUR, reset, at(3600)), Some(0.8));
+        assert_eq!(elapsed(WEEKLY, reset, at(7 * 86_400 / 2)), Some(0.5));
+        // a reading taken before the window began counts as its start
+        assert_eq!(elapsed(WEEKLY, reset, at(8 * 86_400)), Some(0.0));
+        assert_eq!(elapsed(FIVE_HOUR, reset, at(0)), None, "passed");
+        assert_eq!(elapsed(MONTHLY, reset, at(86_400)), None, "a month's length is unknown");
+        let g = &groups(&account(Vendor::Claude, vec![window(FIVE_HOUR, 40.0)]), false, at(3600))[0];
+        assert_eq!(g.account, "default");
+        assert_eq!(g.rows[0].elapsed, Some(0.8));
     }
 
     #[test]
