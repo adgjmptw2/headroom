@@ -52,16 +52,69 @@ pub fn read(auth: &Path, now_ms: i64) -> Result<Vec<Sample>, String> {
     result
 }
 
-/// The `opencode-go` key from OpenCode's login file.
+/// The key from OpenCode's login: `auth.json`'s `opencode-go` entry, or (OpenCode 2.x) `opencode.db`.
 fn key(auth: &Path) -> Result<String, String> {
+    if auth.extension().is_some_and(|e| e.eq_ignore_ascii_case("db")) {
+        return db_key(auth, time::now_ms());
+    }
     let text = std::fs::read_to_string(auth).map_err(|e| format!("OpenCode 로그인 파일을 못 읽음 ({:?})", e.kind()))?;
     let v: Value = serde_json::from_str(&text).map_err(|_| "OpenCode 로그인 파일 형식이 다름".to_owned())?;
     v.pointer("/opencode-go/key")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|k| !k.is_empty() && k.is_ascii() && !k.contains(['\r', '\n']))
-        .map(str::to_owned)
+        .and_then(clean)
         .ok_or_else(|| "OpenCode Go 키 없음 — `opencode auth login`으로 Go에 로그인".to_owned())
+}
+
+fn clean(k: &str) -> Option<String> {
+    let k = k.trim();
+    (!k.is_empty() && k.is_ascii() && !k.contains(['\r', '\n'])).then(|| k.to_owned())
+}
+
+/// OpenCode 2.x: the active `credential` row of `opencode.db` (opened read-only), `opencode-go` before `opencode`.
+/// An API-key login gives its `key`; an OpenCode account login (OAuth) its `access` token while it has not expired
+/// (OpenCode renews it the next time it runs).
+fn db_key(db: &Path, now_ms: i64) -> Result<String, String> {
+    use rusqlite::{Connection, OpenFlags};
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|_| "OpenCode 로그인 DB를 못 엶".to_owned())?;
+    let _ = c.busy_timeout(std::time::Duration::from_secs(2));
+    let mut s = c
+        .prepare(
+            "select value from credential where integration_id in ('opencode-go', 'opencode') and coalesce(active, 1) = 1 \
+             order by integration_id = 'opencode-go' desc, time_updated desc",
+        )
+        .map_err(|_| "OpenCode 로그인 DB 형식이 다름".to_owned())?;
+    let values: Vec<String> = s
+        .query_map([], |r| r.get(0))
+        .map_err(|_| "OpenCode 로그인 DB를 못 읽음".to_owned())?
+        .filter_map(Result::ok)
+        .collect();
+    let mut expired = false;
+    for text in values {
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+        match v.get("type").and_then(Value::as_str) {
+            Some("api") => {
+                if let Some(k) = v.get("key").and_then(Value::as_str).and_then(clean) {
+                    return Ok(k);
+                }
+            }
+            Some("oauth") => {
+                if v.get("expires").and_then(Value::as_i64).is_some_and(|e| e <= now_ms) {
+                    expired = true;
+                    continue;
+                }
+                if let Some(k) = v.get("access").and_then(Value::as_str).and_then(clean) {
+                    return Ok(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(if expired {
+        "OpenCode 로그인 만료 — `opencode`를 한 번 실행하면 갱신됨".to_owned()
+    } else {
+        "OpenCode 로그인 없음 — `opencode auth login`으로 로그인".to_owned()
+    })
 }
 
 /// The error message OpenCode sent (`{"error": {"message": …}}`), cut short; dropped if it contains the key.
@@ -137,6 +190,36 @@ mod tests {
         );
         assert!(parse(b"{\"usage\":{}}", NOW).is_err());
         assert!(parse(b"<html>", NOW).is_err());
+    }
+
+    #[test]
+    fn key_from_opencode_2_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "create table credential (id text primary key, integration_id text, label text not null, value text not null, \
+             connector_id text, method_id text, active integer, time_created integer not null, time_updated integer not null);",
+        )
+        .unwrap();
+        let add = |id: &str, integ: &str, value: &str, active: i64, t: i64| {
+            c.execute(
+                "insert into credential values (?1, ?2, 'x', ?3, null, null, ?4, 0, ?5)",
+                rusqlite::params![id, integ, value, active, t],
+            )
+            .unwrap();
+        };
+        assert!(db_key(&db, NOW).unwrap_err().contains("로그인 없음"));
+        add("a", "opencode", &format!(r#"{{"type":"oauth","access":"old","refresh":"r","expires":{}}}"#, NOW - 1), 1, 1);
+        assert!(db_key(&db, NOW).unwrap_err().contains("만료"), "an expired token is not sent");
+        add("b", "opencode", &format!(r#"{{"type":"oauth","access":"tok","refresh":"r","expires":{}}}"#, NOW + 1), 1, 2);
+        assert_eq!(db_key(&db, NOW).unwrap(), "tok");
+        add("c", "opencode-go", r#"{"type":"api","key":"gokey"}"#, 0, 3);
+        assert_eq!(db_key(&db, NOW).unwrap(), "tok", "an inactive login is skipped");
+        add("d", "opencode-go", r#"{"type":"api","key":"gokey2"}"#, 1, 4);
+        assert_eq!(db_key(&db, NOW).unwrap(), "gokey2", "a Go key comes first");
+        drop(c);
+        assert_eq!(key(&db).unwrap(), "gokey2", "a .db path is read as the database");
     }
 
     #[test]

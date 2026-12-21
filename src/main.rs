@@ -520,6 +520,11 @@ const BG_SCAN_EVERY_MS: i64 = 2 * 60_000;
 fn statusline() {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
+    // debugging what Claude Code sends: with a `statusline-debug` file in the data folder, keep the last input
+    let data = paths::data_dir();
+    if data.join("statusline-debug").is_file() {
+        let _ = std::fs::write(data.join("statusline-last.json"), &input);
+    }
     let now = time::now_ms();
     let dir = config::default_claude_dir();
     let id = paths::folder_id(&dir);
