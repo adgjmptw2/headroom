@@ -136,11 +136,14 @@ pub fn default_codex_dir() -> PathBuf {
 }
 
 /// OpenCode's login file: `$XDG_DATA_HOME/opencode/auth.json`, else `~/.local/share/opencode/auth.json`.
+/// OpenCode 2.x keeps logins in `opencode.db` next to it instead: that one when there is no `auth.json`.
 pub fn default_opencode_auth() -> PathBuf {
-    env_dir("XDG_DATA_HOME")
+    let dir = env_dir("XDG_DATA_HOME")
         .unwrap_or_else(|| paths::home().join(".local").join("share"))
-        .join("opencode")
-        .join("auth.json")
+        .join("opencode");
+    let json = dir.join("auth.json");
+    let db = dir.join("opencode.db");
+    if !json.is_file() && db.is_file() { db } else { json }
 }
 
 /// `%LOCALAPPDATA%\agy\bin\agy.exe`, then `agy.exe` on PATH.

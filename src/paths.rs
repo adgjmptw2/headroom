@@ -8,10 +8,18 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `HEADROOM_HOME` (tests, portable use) or `%LOCALAPPDATA%\headroom`.
+/// `HEADROOM_HOME` (tests, portable use), else `~/.headroom` when that folder exists, else `%LOCALAPPDATA%\headroom`.
+///
+/// `~/.headroom` is for PCs where programs see different `%LOCALAPPDATA%` folders (packaged apps get a private copy
+/// of it): the status line, run by Claude Code inside such an app, and the tray would otherwise keep two stores.
+/// It does not depend on an environment variable reaching every process.
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("HEADROOM_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(d);
+    }
+    let shared = home().join(".headroom");
+    if shared.is_dir() {
+        return shared;
     }
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
